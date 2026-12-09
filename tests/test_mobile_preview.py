@@ -1,5 +1,7 @@
 """PUB-01A 章节手机预览只读端点的回归测试。"""
 
+from datetime import timedelta
+
 from app.domain.states import PageStatus, Resolution
 from app.models import (
     Asset,
@@ -9,7 +11,9 @@ from app.models import (
     MangaPage,
     PageCandidate,
     Project,
+    utcnow,
 )
+from sqlalchemy import event
 
 
 def _make_chapter(db_session) -> tuple[Project, Chapter]:
@@ -134,6 +138,51 @@ def test_mobile_preview_empty_chapter_returns_no_pages(client, db_session):
     response = client.get(f"/api/v1/chapters/{chapter.id}/mobile-preview")
     assert response.status_code == 200
     assert response.json()["pages"] == []
+
+
+def test_chapter_production_reuses_bulk_reads_and_keeps_inspection_scope(client, db_session):
+    project, chapter = _make_chapter(db_session)
+    good, failed, wrong_version, foreign, unselected = [
+        _adopted_page(db_session, project, chapter, number) for number in range(1, 6)
+    ]
+    foreign.selected_candidate_id = good.selected_candidate_id
+    db_session.get(PageCandidate, unselected.selected_candidate_id).is_selected = False
+    wrong_version.storyboard_version = wrong_version.selected_candidate_ack_version = 2
+    now = utcnow() + timedelta(seconds=1)
+    db_session.add_all([
+        InspectionResult(id="a", candidate_id=failed.selected_candidate_id,
+                         storyboard_version=1, category="PRESENCE", outcome="FAIL", created_at=now),
+        InspectionResult(id="z", candidate_id=failed.selected_candidate_id,
+                         storyboard_version=1, category="PRESENCE", outcome="PASS", created_at=now),
+    ])
+    db_session.commit()
+    chapter_id, foreign_page_id = chapter.id, foreign.id
+    db_session.expunge_all()
+    page_queries = []
+
+    def record_query(_conn, _cursor, statement, _args, _context, _many):
+        tables = ("manga_pages", "page_candidates", "inspection_results", "FROM assets")
+        if statement.lstrip().startswith("SELECT") and any(table in statement for table in tables):
+            page_queries.append(statement)
+
+    engine = db_session.get_bind()
+    event.listen(engine, "before_cursor_execute", record_query)
+    try:
+        preview = client.get(f"/api/v1/chapters/{chapter_id}/mobile-preview")
+    finally:
+        event.remove(engine, "before_cursor_execute", record_query)
+
+    assert preview.status_code == 200
+    assert len(page_queries) == 2
+    pages = preview.json()["pages"]
+    assert [page["state"] for page in pages] == [
+        "READY", "NEEDS_REPAIR", "AWAITING_INSPECTION", "AWAITING_SELECTION", "AWAITING_SELECTION",
+    ]
+    assert all(page["image_url"] is None for page in pages[1:])
+    chapter_readiness = client.get(f"/api/v1/chapters/{chapter_id}/production-readiness").json()
+    assert chapter_readiness["ready_pages"] == 1
+    assert chapter_readiness["pages"][3]["selected_candidate_id"] is None
+    assert client.get(f"/api/v1/pages/{foreign_page_id}/export.png").status_code == 409
 
 
 def test_mobile_preview_unknown_chapter_is_404(client):

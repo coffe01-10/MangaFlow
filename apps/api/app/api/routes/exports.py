@@ -22,7 +22,6 @@ from app.models import (
     ExportBundle,
     GenerationRecord,
     MangaPage,
-    PageCandidate,
     Project,
     utcnow,
 )
@@ -45,7 +44,8 @@ from app.services.manga_export import (
 )
 from app.services.media import sanitize_stored_filename
 from app.services.page_completion import (
-    build_page_production_readiness,
+    load_chapter_production,
+    load_page_production,
     production_error_detail,
 )
 
@@ -80,32 +80,24 @@ def _asset_path(asset: Asset) -> Path:
     return path
 
 
+def _stored_export_path(root: Path, storage_key: str) -> Path | None:
+    root = root.resolve()
+    path = (root / storage_key).resolve()
+    return path if path.is_relative_to(root) and path.is_file() else None
+
+
 def _selected_pages(db: Session, chapter: Chapter):
-    pages = list(
-        db.scalars(
-            select(MangaPage)
-            .where(MangaPage.chapter_id == chapter.id)
-            .order_by(MangaPage.page_number)
-        )
-    )
+    pages = load_chapter_production(db, chapter.id)
     if not pages:
         raise HTTPException(status_code=409, detail="章节还没有页面规划")
     result = []
-    for page in pages:
-        production = build_page_production_readiness(db, page)
-        if not production.ready:
-            detail = production_error_detail(production)
+    for entry in pages:
+        page, candidate, asset = entry.page, entry.candidate, entry.asset
+        if not entry.readiness.ready:
+            detail = production_error_detail(entry.readiness)
             detail["message"] = f"第 {page.page_number} 页尚未达到生产通过状态"
             detail["page_number"] = page.page_number
             raise HTTPException(status_code=409, detail=detail)
-        candidate = db.get(PageCandidate, page.selected_candidate_id)
-        asset = (
-            db.get(Asset, candidate.asset_id)
-            if candidate and candidate.asset_id and candidate.deleted_at is None
-            else None
-        )
-        if not asset or asset.deleted_at is not None:
-            raise HTTPException(status_code=409, detail=f"第 {page.page_number} 页采用素材不存在")
         result.append((page, candidate, asset))
     return result
 
@@ -122,17 +114,10 @@ def download_selected_page(
     # The owning chapter's project is the page's scope (issue #143), resolved
     # the same way create_export derives the project.
     ensure_project_scope(db, page, project_id, label="页面")
-    production = build_page_production_readiness(db, page)
-    if not production.ready:
-        raise HTTPException(status_code=409, detail=production_error_detail(production))
-    candidate = db.get(PageCandidate, page.selected_candidate_id)
-    asset = (
-        db.get(Asset, candidate.asset_id)
-        if candidate and candidate.asset_id and candidate.deleted_at is None
-        else None
-    )
-    if not asset or asset.deleted_at is not None:
-        raise HTTPException(status_code=409, detail="页面采用素材不存在")
+    production = load_page_production(db, page)
+    if not production.readiness.ready:
+        raise HTTPException(status_code=409, detail=production_error_detail(production.readiness))
+    asset = production.asset
     path = _asset_path(asset)
     # The route path is fixed (…/export.png) but the delivered filename must
     # match the actual bytes: webp/jpeg candidates delivered as .png break
@@ -196,15 +181,11 @@ def create_export(
 
     ``reuse_existing`` is a worker-side idempotency switch (default off, so
     direct HTTP callers keep the historical one-row-per-POST behavior). The
-    artifact path is deterministic given the selected candidate set, so an
-    existing row with the same (chapter, export_type, storage_key) proves this
-    exact artifact was already committed; it is returned as-is without
-    rewriting the file or inserting a duplicate row. The workflow export node
-    passes True because lease-expiry reclaim and RQ redelivery re-execute the
-    node after a previous attempt already committed the bundle row but before
-    the job completion CAS. The check-then-insert is not atomic: truly
-    concurrent double-execution would still need a DB unique constraint on
-    (chapter_id, export_type, storage_key), which requires a migration.
+    artifact key starts with a token derived from the selected candidates and
+    export parameters. A matching bundle is reused when its files still exist.
+    The workflow export node passes True so a retry can use the result of a
+    previous attempt that committed the bundle before recording job completion.
+    Concurrent retries can still create distinct bundles.
     """
     chapter = db.get(Chapter, chapter_id)
     if not chapter or chapter.deleted_at is not None:
@@ -241,20 +222,9 @@ def create_export(
         f"|{provenance_token_fragment(payload.include_provenance, payload.disclosure_platform)}"
     )
     token = hashlib.sha256(token_material.encode("utf-8")).hexdigest()[:12]
-    # The artifact path is deterministic given the selected candidate set, so
-    # it doubles as the idempotency key for worker-side re-execution.
-    destination = output_dir / {
-        "PNG": f"{token}-pages.zip",
-        "PDF": f"{token}-chapter.pdf",
-    }.get(payload.export_type, f"{token}-project.json")
-
     if reuse_existing:
-        # PNG/PDF/JSON artifacts carry a random serial between the token and
-        # the extension, so an exact storage_key match never hits across
-        # executions. The token prefix is content-addressed (selected
-        # candidate set), which is the idempotency identity.
         key_prefix = f"exports/{project.id}/{chapter.id}/{token}-"
-        existing = db.scalar(
+        existing_bundles = db.scalars(
             select(ExportBundle)
             .where(
                 ExportBundle.chapter_id == chapter.id,
@@ -262,12 +232,12 @@ def create_export(
                 ExportBundle.storage_key.like(f"{key_prefix}%"),
             )
             .order_by(ExportBundle.created_at.desc(), ExportBundle.id.desc())
-            .limit(1)
         )
-        if existing is not None:
-            # The committed row is the idempotency marker: it is only written
-            # after the artifact has been renamed into place, so the file it
-            # points at is complete.
+        needs_sidecar = payload.export_type == "PDF" and payload.include_provenance
+        for existing in existing_bundles:
+            path = _stored_export_path(settings.storage_root, existing.storage_key)
+            if path is None or (needs_sidecar and provenance_sidecar_for(path) is None):
+                continue
             return existing
 
     provenance_document = None
@@ -490,9 +460,8 @@ def download_export(
     if not bundle:
         raise HTTPException(status_code=404, detail="导出记录不存在")
     ensure_project_scope(db, bundle, project_id, label="导出记录")
-    root = get_settings().storage_root.resolve()
-    path = (root / bundle.storage_key).resolve()
-    if not path.is_relative_to(root) or not path.is_file():
+    path = _stored_export_path(get_settings().storage_root, bundle.storage_key)
+    if path is None:
         raise HTTPException(status_code=404, detail="导出文件不存在")
     # P0-3: a PDF export written with include_provenance owns a server-side
     # ``{name}.provenance.json`` sidecar. The proof bundle must reach the user

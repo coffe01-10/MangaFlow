@@ -1,4 +1,4 @@
-import type { Edge, Node } from "@xyflow/react";
+import { Position, type Edge, type Node } from "@xyflow/react";
 import type { WorkflowGraph, WorkflowGraphNode, WorkflowGroup, WorkflowNodeRun, WorkflowNodeType } from "./api";
 
 export type StudioNodeData = {
@@ -11,6 +11,9 @@ export type StudioNodeData = {
 export type StudioNode = Node<StudioNodeData, "mangaNode" | "flowGroup">;
 export type StudioEdge = Edge<{ sourcePort: string; targetPort: string }>;
 export type Arrangement = "left" | "right" | "top" | "bottom" | "horizontal" | "vertical";
+
+const GROUP_WIDTH = 280;
+export const groupPortY = (index: number) => 100 + 40 * index;
 
 export const EMPTY_CONFIG: WorkflowGraphNode["config"] = {
   model_alias: null, prompt_template: "", system_instruction: "", temperature: 0.2,
@@ -72,7 +75,11 @@ export function arrangeNodes(nodes: StudioNode[], ids: Set<string>, mode: Arrang
 }
 
 export function groupBounds(group: WorkflowGroup, nodes: StudioNode[]) {
-  const members = nodes.filter((node) => group.node_ids.includes(node.id));
+  const ids = new Set(group.node_ids);
+  return boundsOfMembers(nodes.filter((node) => ids.has(node.id)));
+}
+
+function boundsOfMembers(members: StudioNode[]) {
   const x = Math.min(...members.map((node) => node.position.x)) - 24;
   const y = Math.min(...members.map((node) => node.position.y)) - 56;
   return { x, y,
@@ -89,43 +96,75 @@ export function resolveHandle(nodeId: string, handle: string | null | undefined,
 }
 
 export function projectGroups(nodes: StudioNode[], edges: StudioEdge[], groups: WorkflowGroup[]) {
-  const collapsed = new Map<string, string>();
+  const activeGroups = cleanGroups(groups, nodes);
+  const groupByNode = new Map<string, WorkflowGroup>();
+  const membersByGroup = new Map<string, StudioNode[]>();
+  for (const group of activeGroups) {
+    membersByGroup.set(group.id, []);
+    for (const id of group.node_ids) groupByNode.set(id, group);
+  }
+  for (const node of nodes) {
+    const group = groupByNode.get(node.id);
+    if (group) membersByGroup.get(group.id)!.push(node);
+  }
+
+  // A group exposes its unused ports and ports linked outside the group.
+  const incomingPorts = new Map<string, boolean>();
+  const outgoingPorts = new Map<string, boolean>();
+  const projectedEdges = edges.map((edge) => {
+    const source = groupByNode.get(edge.source);
+    const target = groupByNode.get(edge.target);
+    const sourcePort = `${edge.source}:${edge.sourceHandle}`;
+    const targetPort = `${edge.target}:${edge.targetHandle}`;
+    const crossesBoundary = source !== target;
+    if (source) outgoingPorts.set(sourcePort, crossesBoundary || outgoingPorts.get(sourcePort) === true);
+    if (target) incomingPorts.set(targetPort, crossesBoundary || incomingPorts.get(targetPort) === true);
+    return { ...edge, hidden: Boolean(source?.collapsed && source === target),
+      source: source?.collapsed ? source.id : edge.source,
+      target: target?.collapsed ? target.id : edge.target,
+      sourceHandle: source?.collapsed ? sourcePort : edge.sourceHandle,
+      targetHandle: target?.collapsed ? targetPort : edge.targetHandle,
+    };
+  });
+
   const groupNodes: StudioNode[] = [];
-  for (const group of cleanGroups(groups, nodes)) {
-    const bounds = groupBounds(group, nodes);
-    const members = nodes.filter((node) => group.node_ids.includes(node.id));
-    const memberIds = new Set(group.node_ids);
-    if (group.collapsed) group.node_ids.forEach((id) => collapsed.set(id, group.id));
-    const ports = (direction: "inputs" | "outputs") => members.flatMap((node) => node.data.graphNode[direction]
-      .filter((port) => {
-        const links = edges.filter((edge) => direction === "inputs"
-          ? edge.target === node.id && edge.targetHandle === port.id
-          : edge.source === node.id && edge.sourceHandle === port.id);
-        return !links.length || links.some((edge) => !memberIds.has(direction === "inputs" ? edge.source : edge.target));
-      })
-      .map((port) => ({ ...port, id: `${node.id}:${port.id}`, label: `${node.data.graphNode.name} · ${port.label}` })));
+  for (const group of activeGroups) {
+    const members = membersByGroup.get(group.id)!;
+    const bounds = boundsOfMembers(members);
+    const ports = (direction: "inputs" | "outputs") => {
+      const linkedPorts = direction === "inputs" ? incomingPorts : outgoingPorts;
+      return members.flatMap((node) => node.data.graphNode[direction]
+        .filter((port) => linkedPorts.get(`${node.id}:${port.id}`) !== false)
+        .map((port) => ({ ...port, id: `${node.id}:${port.id}`, label: `${node.data.graphNode.name} · ${port.label}` })));
+    };
     const statuses = members.map((node) => node.data.runStatus);
     const runStatus = statuses.includes("FAILED") ? "FAILED" : statuses.includes("RUNNING") ? "RUNNING"
       : statuses.every((status) => status === "COMPLETED" || status === "SKIPPED") ? "COMPLETED"
       : statuses.find(Boolean);
+    const groupInputs = ports("inputs");
+    const groupOutputs = ports("outputs");
     groupNodes.push({ id: group.id, type: "flowGroup", position: { x: bounds.x, y: bounds.y },
       selected: false, zIndex: group.collapsed ? 1 : -1,
-      style: { width: group.collapsed ? 280 : bounds.width, height: group.collapsed ? undefined : bounds.height },
+      // Controlled group nodes are synthetic, so their measured dimensions are not saved.
+      width: group.collapsed ? GROUP_WIDTH : Math.max(GROUP_WIDTH, bounds.width),
+      height: group.collapsed ? groupPortY(Math.max(groupInputs.length, groupOutputs.length)) : bounds.height,
+      handles: group.collapsed ? [
+        ...groupInputs.map((port, index) => ({
+          id: port.id, type: "target" as const, position: Position.Left, x: 0, y: groupPortY(index),
+        })),
+        ...groupOutputs.map((port, index) => ({
+          id: port.id, type: "source" as const, position: Position.Right, x: GROUP_WIDTH, y: groupPortY(index),
+        })),
+      ] : [],
       data: { group, membersSelected: members.every((node) => node.selected), runStatus, graphNode: {
         id: group.id, type: "group", name: group.name, position: bounds,
-        inputs: ports("inputs"), outputs: ports("outputs"), config: EMPTY_CONFIG,
+        inputs: groupInputs, outputs: groupOutputs, config: EMPTY_CONFIG,
       } },
     });
   }
   return {
-    nodes: [...groupNodes, ...nodes.map((node) => ({ ...node, hidden: collapsed.has(node.id) }))],
-    edges: edges.map((edge) => {
-      const source = collapsed.get(edge.source), target = collapsed.get(edge.target);
-      return { ...edge, hidden: Boolean(source && source === target),
-        source: source ?? edge.source, target: target ?? edge.target,
-        sourceHandle: source ? `${edge.source}:${edge.sourceHandle}` : edge.sourceHandle,
-        targetHandle: target ? `${edge.target}:${edge.targetHandle}` : edge.targetHandle };
-    }),
+    nodes: [...groupNodes, ...nodes.map((node) => ({ ...node, hidden: groupByNode.get(node.id)?.collapsed ?? false }))],
+    edges: projectedEdges,
   };
 }
 

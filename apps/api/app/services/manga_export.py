@@ -99,7 +99,7 @@ def scaled_page_height(src_width: int | None, src_height: int | None, target_wid
     if not src_width or not src_height or src_width <= 0 or src_height <= 0:
         # 契约 §7：尺寸缺失是素材数据缺陷（409），不是参数错误（422）。
         raise WebtoonExportError("采用素材缺少尺寸信息，无法条漫导出", status_code=409)
-    return round(src_height * target_width / src_width)
+    return max(1, (src_height * target_width + src_width // 2) // src_width)
 
 
 @dataclass(frozen=True)
@@ -134,14 +134,12 @@ def compute_slices(
     for index, height in enumerate(heights):
         top = cursor
         bottom = top + height
-        if top > slice_start and bottom - slice_start > max_slice_height:
+        if parts and bottom - slice_start > max_slice_height:
             _flush_slice(slices, parts, gap_px)
             parts = []
+        if not parts:
             slice_start = top
         if height > max_slice_height:
-            if parts:
-                _flush_slice(slices, parts, gap_px)
-                parts = []
             offset = 0
             while offset < height:
                 seg = min(max_slice_height, height - offset)
@@ -154,7 +152,6 @@ def compute_slices(
                     )
                 )
                 offset += seg
-            slice_start = bottom
         else:
             parts.append(SlicePart(index, 0, height))
         cursor = bottom + gap_px

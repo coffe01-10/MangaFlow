@@ -43,7 +43,7 @@ export function scaledPageHeight(
   targetWidth: number,
 ): number {
   if (width && height && width > 0 && height > 0) {
-    return Math.round((height * targetWidth) / width);
+    return Math.max(1, Math.round((height * targetWidth) / width));
   }
   return Math.round((targetWidth * 4) / 3);
 }
@@ -78,9 +78,9 @@ export function computeStrip(
 
   let sliceStart = 0;
   let sliceItems: string[] = [];
-  tops.forEach((entry) => {
+  tops.forEach((entry, index) => {
     const bottom = entry.top + entry.height;
-    if (entry.top > sliceStart && bottom - sliceStart > maxSlicePx) {
+    if (sliceItems.length && bottom - sliceStart > maxSlicePx) {
       slices.push({
         index: slices.length + 1,
         start: sliceStart,
@@ -105,7 +105,7 @@ export function computeStrip(
         });
         offset += seg;
       }
-      sliceStart = bottom;
+      sliceStart = tops[index + 1]?.top ?? bottom;
       sliceItems = [];
       return;
     }

@@ -15,6 +15,7 @@ from app.models import (
     Panel,
     Project,
     StyleProfile,
+    utcnow,
 )
 from app.worker_tasks import StaleStoryboardVersionError, _run_page_generate
 from sqlalchemy import text
@@ -32,7 +33,10 @@ def test_dashboard_returns_real_counts_review_state_and_next_action(client, db_s
     db_session.add(chapter)
     db_session.flush()
     pages = [
-        MangaPage(chapter_id=chapter.id, page_number=1, storyboard_version=2),
+        MangaPage(
+            chapter_id=chapter.id, page_number=1, storyboard_version=2,
+            continuity_status="NEEDS_RECHECK",
+        ),
         MangaPage(chapter_id=chapter.id, page_number=2),
     ]
     db_session.add_all(pages)
@@ -54,15 +58,22 @@ def test_dashboard_returns_real_counts_review_state_and_next_action(client, db_s
     db_session.add(candidate)
     db_session.flush()
     pages[0].selected_candidate_id = candidate.id
-    db_session.add(
+    db_session.add_all([
         GenerationJob(
             project_id=project["id"],
             target_type="PAGE",
             target_id=pages[1].id,
             job_type="PAGE_GENERATE",
-            status=JobStatus.GENERATING,
+            status=status,
         )
+        for status in (JobStatus.GENERATING, JobStatus.QUEUED, JobStatus.FAILED, JobStatus.COMPLETED)
+    ])
+    archived_chapter = Chapter(
+        project_id=project["id"], title="已归档", ordinal=2, deleted_at=utcnow(),
     )
+    db_session.add(archived_chapter)
+    db_session.flush()
+    db_session.add(MangaPage(chapter_id=archived_chapter.id, page_number=1))
     db_session.commit()
 
     response = client.get("/api/v1/projects/dashboard")
@@ -74,12 +85,19 @@ def test_dashboard_returns_real_counts_review_state_and_next_action(client, db_s
         "page_count": 2,
         "selected_page_count": 1,
         "review_page_count": 1,
-        "pending_job_count": 1,
+        "pending_job_count": 2,
     }
     item = dashboard["projects"][0]
     assert (item["chapter_count"], item["page_count"], item["candidate_count"]) == (1, 2, 1)
     assert item["stale_selected_page_count"] == 1
+    assert item["failed_job_count"] == 1
     assert item["next_action"]["section"] == "storyboard"
+
+    pages[0].continuity_status = "PASSED"
+    pages[0].selected_candidate_ack_version = pages[0].storyboard_version
+    db_session.commit()
+    item = client.get("/api/v1/projects/dashboard").json()["projects"][0]
+    assert (item["stale_selected_page_count"], item["review_page_count"]) == (1, 0)
 
 
 def test_candidate_version_states_and_keep_old_selection(client, db_session):

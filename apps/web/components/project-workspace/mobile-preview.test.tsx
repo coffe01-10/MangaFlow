@@ -44,13 +44,13 @@ function previewFixture(): ChapterMobilePreview {
   };
 }
 
-function renderPreview() {
+function renderPreview(onExport?: React.ComponentProps<typeof MobilePreview>["onExport"]) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   render(
     <QueryClientProvider client={client}>
-      <MobilePreview chapterId="chapter-1" onClose={() => undefined} />
+      <MobilePreview chapterId="chapter-1" onClose={() => undefined} onExport={onExport} />
     </QueryClientProvider>,
   );
 }
@@ -87,5 +87,16 @@ describe("MobilePreview 章节手机预览", () => {
     previewApi.mockReset().mockRejectedValue(new Error("boom"));
     renderPreview();
     await waitFor(() => expect(screen.getByText("预览加载失败，请稍后重试。")).toBeTruthy());
+  });
+
+  it("空章节不能发起导出", async () => {
+    previewApi.mockResolvedValue({ ...previewFixture(), pages: [] });
+    const onExport = vi.fn();
+    renderPreview(onExport);
+    await screen.findByText("该章节还没有分页。");
+    const button = screen.getByRole("button", { name: "导出条漫包" });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(onExport).not.toHaveBeenCalled();
   });
 });

@@ -28,23 +28,18 @@ def _selected_nodes(graph: WorkflowGraph, start_ids: list[str], stop_ids: list[s
     if any(item not in node_ids for item in [*start_ids, *stop_ids]):
         raise ValueError("运行范围包含不存在的节点")
     outgoing: dict[str, list[str]] = defaultdict(list)
+    incoming = {edge.target_node for edge in graph.edges}
+    stops = set(stop_ids)
     for edge in graph.edges:
         outgoing[edge.source_node].append(edge.target_node)
     selected: set[str] = set()
-    queue = deque(
-        start_ids
-        or [
-            node.id
-            for node in graph.nodes
-            if not any(edge.target_node == node.id for edge in graph.edges)
-        ]
-    )
+    queue = deque(start_ids or [node.id for node in graph.nodes if node.id not in incoming])
     while queue:
         item = queue.popleft()
         if item in selected:
             continue
         selected.add(item)
-        if item not in stop_ids:
+        if item not in stops:
             queue.extend(outgoing[item])
     return selected
 

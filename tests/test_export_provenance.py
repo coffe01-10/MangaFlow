@@ -547,3 +547,33 @@ def test_reuse_existing_respects_provenance_token(
         reuse_existing=True,
     )
     assert plain.id != traced.id
+
+
+def test_reuse_existing_regenerates_pdf_with_missing_provenance(
+    client, db_session, storage_root
+):
+    from PIL import Image
+
+    seeded = _seed_ready_chapter(db_session)
+    chapter = seeded["chapter"]
+    asset = db_session.get(Asset, seeded["candidate"].asset_id)
+    path = storage_root / asset.storage_key
+    path.parent.mkdir()
+    Image.new("RGB", (asset.width, asset.height), color="navy").save(path)
+    url = f"/api/v1/chapters/{chapter.id}/exports?reuse_existing=true"
+    payload = {"export_type": "PDF", "include_provenance": True, "disclosure_platform": "KDP"}
+
+    first = client.post(url, json=payload)
+    assert first.status_code == 201, first.text
+    bundle_id = first.json()["id"]
+    assert client.post(url, json=payload).json()["id"] == bundle_id
+
+    pdf = storage_root / db_session.get(ExportBundle, bundle_id).storage_key
+    pdf.with_suffix(".provenance.json").unlink()
+    repaired = client.post(url, json=payload)
+    assert repaired.status_code == 201, repaired.text
+    repaired_id = repaired.json()["id"]
+    assert repaired_id != bundle_id
+    download = client.get(f"/api/v1/exports/{repaired_id}/download")
+    assert download.status_code == 200
+    assert download.headers["content-type"] == "application/zip"

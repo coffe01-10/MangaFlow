@@ -938,11 +938,12 @@ public sealed partial class WorkflowView : WorkspaceView
         edgePaths.Clear();
         // 选中键可能指向已被 Undo/删节点移除的边，重建前先收敛掉悬空引用
         if (selectedEdgeKey != null && edges.All(e => EdgeKey(e) != selectedEdgeKey)) selectedEdgeKey = null;
+        var nodesById = new Dictionary<string, WorkflowNode>(nodes.Count, StringComparer.Ordinal);
+        foreach (var node in nodes) nodesById.TryAdd(node.Id, node);
         foreach (var edge in edges)
         {
-            var from = nodes.FirstOrDefault(n => n.Id == edge.Source);
-            var to = nodes.FirstOrDefault(n => n.Id == edge.Target);
-            if (from == null || to == null) continue;
+            if (!nodesById.TryGetValue(edge.Source, out var from)
+                || !nodesById.TryGetValue(edge.Target, out var to)) continue;
             var geometry = EdgeGeometry(from, edge.SourcePort, to, edge.TargetPort);
             if (geometry == null) continue;   // 端口 id 漂移（P3b）：宁可少画不可画错
             var curve = new System.Windows.Shapes.Path

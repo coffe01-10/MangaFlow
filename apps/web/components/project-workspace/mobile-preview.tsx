@@ -118,7 +118,7 @@ export function MobilePreview({
           <button
             type="button"
             className="mobile-preview-export"
-            disabled={exportPending || !preview.data || blockedCount > 0}
+            disabled={exportPending || pages.length === 0 || blockedCount > 0}
             title={blockedCount > 0 ? "存在未达标页面，达到生产通过后才能导出条漫包" : "按当前参数生成条漫 ZIP"}
             onClick={() =>
               onExport({
@@ -141,9 +141,8 @@ export function MobilePreview({
         <div className="mobile-preview-stage">
           <div className="mobile-preview-device" style={{ width: viewportWidth }}>
             <div className="mobile-preview-strip" style={{ height: stripDisplayHeight }}>
-              {pages.map((page) => {
-                const layout = strip.items.find((item) => item.id === page.page_id);
-                if (!layout) return null;
+              {pages.map((page, index) => {
+                const layout = strip.items[index];
                 return (
                   <PreviewSlot
                     key={page.page_id}

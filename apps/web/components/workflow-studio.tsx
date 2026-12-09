@@ -67,7 +67,7 @@ import { ClampedNumberInput } from "./clamped-number-input";
 import { WorkflowDialog } from "./workflow-dialog";
 import { COLLECT_COMMANDS, OPEN_COMMANDS, type StudioCommand } from "./command-palette";
 import {
-  arrangeNodes, cleanGroups, duplicateNodes, elapsed, groupBounds, insertNode, matchingPorts,
+  arrangeNodes, cleanGroups, duplicateNodes, elapsed, groupBounds, groupPortY, insertNode, matchingPorts,
   projectGroups, readLocalList, resolveHandle,
   type Arrangement, type InsertContext, type SavedTemplate, type StudioNode, type StudioNodeData, type StudioEdge,
 } from "@/lib/workflow-editor";
@@ -135,7 +135,7 @@ const FlowGroup = memo(function FlowGroup({ data, selected }: NodeProps<StudioNo
     <header style={{ borderColor: group.color }}><strong>{group.name}</strong><button className="nodrag nopan" onClick={() => toggle(group.id)} aria-label={`${group.collapsed ? "展开" : "折叠"}分组 ${group.name}`}>{group.collapsed ? "+" : "−"}</button></header>
     <p>{group.node_ids.length} 个节点{data.runStatus ? ` · ${statusLabel[data.runStatus] ?? data.runStatus}` : ""}</p>
     {group.collapsed && <div className={styles.groupPorts}>{(["inputs", "outputs"] as const).map((direction) => <div key={direction}>{data.graphNode[direction].map((port, index) => <label key={port.id}>
-      <Handle type={direction === "inputs" ? "target" : "source"} id={port.id} position={direction === "inputs" ? Position.Left : Position.Right} style={{ top: 100 + index * 40 }} />
+      <Handle type={direction === "inputs" ? "target" : "source"} id={port.id} position={direction === "inputs" ? Position.Left : Position.Right} style={{ top: groupPortY(index) }} />
       <span title={port.label}>{port.label}</span>
     </label>)}</div>)}</div>}
   </section>;
@@ -936,7 +936,7 @@ export default function WorkflowStudio({ projectId }: { projectId: string }) {
   const projected = useMemo(() => {
     const running = new Set(displayedRun?.node_runs.filter((item) => item.status === "RUNNING").map((item) => item.node_id));
     const result = projectGroups(renderedNodes, edges.map((edge) => ({ ...edge, animated: running.has(edge.target), className: running.has(edge.target) ? styles.activeEdge : undefined })), groups);
-    return result;
+    return { ...result, edges: result.edges.filter((edge) => !edge.hidden) };
   }, [renderedNodes, edges, groups, displayedRun]);
   const toggleGroup = useCallback((id: string) => {
     record(); setGroups((items) => items.map((group) => group.id === id ? { ...group, collapsed: !group.collapsed } : group)); scheduleSave();

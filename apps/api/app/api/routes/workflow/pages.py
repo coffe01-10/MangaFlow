@@ -9,7 +9,6 @@ from app.api.routes.workflow.common import _page, _page_candidate_count, _page_r
 from app.config import get_settings
 from app.database import get_db
 from app.models import (
-    Asset,
     Chapter,
     GenerationBatch,
     MangaPage,
@@ -30,6 +29,7 @@ from app.schemas import (
 from app.services.page_completion import (
     build_chapter_production_readiness,
     build_page_production_readiness,
+    load_chapter_production,
 )
 from app.services.page_readiness import build_page_readiness
 
@@ -108,38 +108,10 @@ def get_chapter_mobile_preview(
     if not chapter or chapter.deleted_at is not None:
         raise HTTPException(status_code=404, detail="章节不存在")
     ensure_project_scope(db, chapter, project_id, label="章节")
-    pages = list(
-        db.scalars(
-            select(MangaPage)
-            .where(MangaPage.chapter_id == chapter_id)
-            .order_by(MangaPage.page_number, MangaPage.revision_no)
-        )
-    )
-    states = {
-        entry.page_id: entry
-        for entry in build_chapter_production_readiness(db, chapter).pages
-    }
-    candidate_ids = {
-        entry.selected_candidate_id
-        for entry in states.values()
-        if entry.ready and entry.selected_candidate_id
-    }
-    candidates = {
-        candidate.id: candidate
-        for candidate in db.scalars(
-            select(PageCandidate).where(PageCandidate.id.in_(candidate_ids))
-        )
-    } if candidate_ids else {}
-    asset_ids = {candidate.asset_id for candidate in candidates.values() if candidate.asset_id}
-    assets = {
-        asset.id: asset
-        for asset in db.scalars(select(Asset).where(Asset.id.in_(asset_ids)))
-    } if asset_ids else {}
     items: list[MobilePreviewPageRead] = []
-    for page in pages:
-        entry = states[page.id]
-        candidate = candidates.get(entry.selected_candidate_id) if entry.ready else None
-        asset = assets.get(candidate.asset_id) if candidate and candidate.asset_id else None
+    for production in load_chapter_production(db, chapter_id):
+        page, entry = production.page, production.readiness
+        asset = production.asset if entry.ready else None
         items.append(
             MobilePreviewPageRead(
                 page_id=page.id,

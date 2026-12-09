@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import case, func, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.helpers import reject_required_nulls
@@ -38,6 +38,7 @@ from app.services.credential_source import (
     credential_source_for_protocol,
     environment_credentials_ready,
 )
+from app.services.job_service import ACTIVE_JOB_STATUSES
 from app.services.model_availability import count_available_catalog_models
 from app.settings_schemas import ProjectSummaryRead
 
@@ -135,28 +136,34 @@ def _get_dashboard_snapshot(db: Session) -> ProjectDashboardRead:
             projects=[],
         )
 
-    project_ids = [project.id for project in projects]
-    chapter_rows = list(
-        db.execute(
-            select(Chapter.id, Chapter.project_id).where(
-                Chapter.project_id.in_(project_ids), Chapter.deleted_at.is_(None)
+    active_projects = select(Project.id).where(Project.deleted_at.is_(None))
+    stale = and_(
+        PageCandidate.id.is_not(None),
+        PageCandidate.based_on_storyboard_version.is_distinct_from(MangaPage.storyboard_version),
+    )
+    needs_review = or_(
+        MangaPage.continuity_status.in_({"NEEDS_REVIEW", "NEEDS_RECHECK"}),
+        and_(
+            stale,
+            MangaPage.selected_candidate_ack_version.is_distinct_from(MangaPage.storyboard_version),
+        ),
+    )
+    chapter_stats = {
+        row.project_id: row
+        for row in db.execute(
+            select(
+                Chapter.project_id,
+                func.count(Chapter.id.distinct()).label("chapter_count"),
+                func.count(MangaPage.id).label("page_count"),
+                func.count().filter(MangaPage.selected_candidate_id != "").label("selected_count"),
+                func.count().filter(needs_review).label("review_count"),
+                func.count().filter(stale).label("stale_count"),
             )
-        )
-    )
-    project_by_chapter = {row.id: row.project_id for row in chapter_rows}
-    chapter_ids = list(project_by_chapter)
-    pages = (
-        list(db.scalars(select(MangaPage).where(MangaPage.chapter_id.in_(chapter_ids))))
-        if chapter_ids
-        else []
-    )
-    selected_ids = [page.selected_candidate_id for page in pages if page.selected_candidate_id]
-    selected_candidates = {
-        candidate.id: candidate
-        for candidate in (
-            db.scalars(select(PageCandidate).where(PageCandidate.id.in_(selected_ids)))
-            if selected_ids
-            else []
+            .select_from(Chapter)
+            .outerjoin(MangaPage, MangaPage.chapter_id == Chapter.id)
+            .outerjoin(PageCandidate, PageCandidate.id == MangaPage.selected_candidate_id)
+            .where(Chapter.project_id.in_(active_projects), Chapter.deleted_at.is_(None))
+            .group_by(Chapter.project_id)
         )
     }
     candidate_counts = dict(
@@ -164,71 +171,33 @@ def _get_dashboard_snapshot(db: Session) -> ProjectDashboardRead:
             select(GenerationBatch.project_id, func.count(PageCandidate.id))
             .join(PageCandidate, PageCandidate.batch_id == GenerationBatch.id)
             .where(
-                GenerationBatch.project_id.in_(project_ids),
+                GenerationBatch.project_id.in_(active_projects),
                 PageCandidate.deleted_at.is_(None),
             )
             .group_by(GenerationBatch.project_id)
         ).all()
     )
-    job_rows = list(
-        db.execute(
-            select(GenerationJob.project_id, GenerationJob.status, func.count(GenerationJob.id))
-            .where(GenerationJob.project_id.in_(project_ids))
-            .group_by(GenerationJob.project_id, GenerationJob.status)
+    job_stats = {
+        row.project_id: row
+        for row in db.execute(
+            select(
+                GenerationJob.project_id,
+                func.count().filter(GenerationJob.status.in_(ACTIVE_JOB_STATUSES)).label("pending"),
+                func.count().filter(GenerationJob.status == JobStatus.FAILED).label("failed"),
+            )
+            .where(GenerationJob.project_id.in_(active_projects))
+            .group_by(GenerationJob.project_id)
         )
-    )
-
-    pending_statuses = {
-        JobStatus.WAITING,
-        JobStatus.QUEUED,
-        JobStatus.PREPARING,
-        JobStatus.UPLOADING_REFERENCES,
-        JobStatus.GENERATING,
-        JobStatus.OCR_CHECKING,
-        JobStatus.CONSISTENCY_CHECKING,
-        JobStatus.REPAIRING,
     }
-    chapters_by_project: dict[str, int] = {project_id: 0 for project_id in project_ids}
-    pages_by_project: dict[str, list[MangaPage]] = {project_id: [] for project_id in project_ids}
-    jobs_by_project: dict[str, dict[str, int]] = {
-        project_id: {"pending": 0, "failed": 0} for project_id in project_ids
-    }
-    for row in chapter_rows:
-        chapters_by_project[row.project_id] += 1
-    for page in pages:
-        pages_by_project[project_by_chapter[page.chapter_id]].append(page)
-    for project_id, job_status, count in job_rows:
-        if job_status in pending_statuses:
-            jobs_by_project[project_id]["pending"] += count
-        elif job_status == JobStatus.FAILED:
-            jobs_by_project[project_id]["failed"] += count
 
     items: list[ProjectDashboardItem] = []
     for project in projects:
-        project_pages = pages_by_project[project.id]
-        selected_page_count = sum(bool(page.selected_candidate_id) for page in project_pages)
-        stale_selected_page_count = 0
-        review_page_ids: set[str] = set()
-        for page in project_pages:
-            if page.continuity_status in {"NEEDS_REVIEW", "NEEDS_RECHECK"}:
-                review_page_ids.add(page.id)
-            selected = selected_candidates.get(page.selected_candidate_id or "")
-            selected_is_stale = bool(
-                selected
-                and (
-                    selected.based_on_storyboard_version is None
-                    or selected.based_on_storyboard_version != page.storyboard_version
-                )
-            )
-            if selected_is_stale:
-                stale_selected_page_count += 1
-                if page.selected_candidate_ack_version != page.storyboard_version:
-                    review_page_ids.add(page.id)
-
-        chapter_count = chapters_by_project[project.id]
-        page_count = len(project_pages)
-        candidate_count = candidate_counts.get(project.id, 0)
-        job_counts = jobs_by_project[project.id]
+        chapter = chapter_stats.get(project.id)
+        jobs = job_stats.get(project.id)
+        chapter_count, page_count, selected_count, review_count, stale_count = (
+            chapter[1:] if chapter else (0, 0, 0, 0, 0)
+        )
+        pending_count, failed_count = (jobs.pending, jobs.failed) if jobs else (0, 0)
         if not chapter_count:
             next_action = DashboardNextAction(
                 section="source", label="导入第一章", reason="项目还没有原作章节"
@@ -237,19 +206,19 @@ def _get_dashboard_snapshot(db: Session) -> ProjectDashboardRead:
             next_action = DashboardNextAction(
                 section="storyboard", label="创建分页分镜", reason="章节尚未规划漫画页面"
             )
-        elif review_page_ids:
+        elif review_count:
             next_action = DashboardNextAction(
                 section="storyboard",
-                label=f"复查 {len(review_page_ids)} 页",
+                label=f"复查 {review_count} 页",
                 reason="分镜或已采用候选需要确认",
             )
-        elif selected_page_count < page_count:
+        elif selected_count < page_count:
             next_action = DashboardNextAction(
                 section="generate",
                 label="继续生成",
-                reason=f"还有 {page_count - selected_page_count} 页未采用候选",
+                reason=f"还有 {page_count - selected_count} 页未采用候选",
             )
-        elif job_counts["failed"]:
+        elif failed_count:
             next_action = DashboardNextAction(
                 section="jobs", label="处理失败任务", reason="任务中心存在失败记录"
             )
@@ -263,12 +232,12 @@ def _get_dashboard_snapshot(db: Session) -> ProjectDashboardRead:
                 project=ProjectRead.model_validate(project),
                 chapter_count=chapter_count,
                 page_count=page_count,
-                selected_page_count=selected_page_count,
-                review_page_count=len(review_page_ids),
-                stale_selected_page_count=stale_selected_page_count,
-                candidate_count=candidate_count,
-                pending_job_count=job_counts["pending"],
-                failed_job_count=job_counts["failed"],
+                selected_page_count=selected_count,
+                review_page_count=review_count,
+                stale_selected_page_count=stale_count,
+                candidate_count=candidate_counts.get(project.id, 0),
+                pending_job_count=pending_count,
+                failed_job_count=failed_count,
                 next_action=next_action,
             )
         )
@@ -289,17 +258,6 @@ def _get_dashboard_snapshot(db: Session) -> ProjectDashboardRead:
 @router.get("/{project_id}/summary", response_model=ProjectSummaryRead)
 def get_project_summary(project_id: str, db: Session = Depends(get_db)) -> ProjectSummaryRead:
     """Return the small, shared project shell payload in one database round trip."""
-
-    pending_statuses = (
-        JobStatus.WAITING,
-        JobStatus.QUEUED,
-        JobStatus.PREPARING,
-        JobStatus.UPLOADING_REFERENCES,
-        JobStatus.GENERATING,
-        JobStatus.OCR_CHECKING,
-        JobStatus.CONSISTENCY_CHECKING,
-        JobStatus.REPAIRING,
-    )
 
     chapter_count = (
         select(func.count(Chapter.id))
@@ -354,7 +312,7 @@ def get_project_summary(project_id: str, db: Session = Depends(get_db)) -> Proje
         select(func.count(GenerationJob.id))
         .where(
             GenerationJob.project_id == Project.id,
-            GenerationJob.status.in_(pending_statuses),
+            GenerationJob.status.in_(ACTIVE_JOB_STATUSES),
         )
         .correlate(Project)
         .scalar_subquery()

@@ -130,7 +130,9 @@ def library(
             payload = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")))
             cursor_time = datetime.fromisoformat(payload["created_at"])
             cursor_id = payload["id"]
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+            if not isinstance(cursor_id, str) or not cursor_id:
+                raise ValueError("invalid batch id")
+        except (ValueError, KeyError, TypeError) as error:
             raise HTTPException(status_code=422, detail="素材库游标无效") from error
         batch_query = batch_query.where(
             or_(

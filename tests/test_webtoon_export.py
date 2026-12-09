@@ -62,11 +62,22 @@ def test_compute_slices_oversized_remainder_forms_tail_slice():
     assert all(slice_.hard_cut for slice_ in slices)
 
 
+def test_compute_slices_never_emits_gap_only_slices_after_hard_cut():
+    slices = compute_slices([1100, 1200, 1000], gap_px=16, max_slice_height=1000)
+    assert [slice_.height for slice_ in slices] == [1000, 100, 1000, 200, 1000]
+    assert [slice_.parts[0].page_index for slice_ in slices] == [0, 0, 1, 1, 2]
+
+
 def test_scaled_page_height_missing_dimensions_rejected():
     with pytest.raises(WebtoonExportError):
         scaled_page_height(None, 2160, 1080)
     with pytest.raises(WebtoonExportError):
         scaled_page_height(0, 2160, 1080)
+
+
+def test_scaled_page_height_matches_preview_rounding_and_keeps_one_pixel():
+    assert scaled_page_height(2000, 5, 1000) == 3
+    assert scaled_page_height(4096, 1, 750) == 1
 
 
 def test_resolve_params_defaults_and_overrides():

@@ -12,6 +12,11 @@ describe("scaledPageHeight", () => {
     expect(scaledPageHeight(null, null, 1080)).toBe(1440);
     expect(scaledPageHeight(0, 100, 1080)).toBe(1440);
   });
+
+  it("与导出使用相同的半像素舍入，且至少保留一像素", () => {
+    expect(scaledPageHeight(2000, 5, 1000)).toBe(3);
+    expect(scaledPageHeight(4096, 1, 750)).toBe(1);
+  });
 });
 
 describe("computeStrip", () => {
@@ -84,5 +89,15 @@ describe("computeStrip", () => {
     expect(strip.slices).toHaveLength(6);
     expect(strip.slices[0]).toMatchObject({ start: 0, end: 1000, oversized: true });
     expect(strip.slices[5]).toMatchObject({ start: 5000, end: 5300, oversized: true });
+  });
+
+  it("连续硬切页和其后的整页保留间距而不会生成空片", () => {
+    const strip = computeStrip([
+      { id: "a", heightPx: 1100 }, { id: "b", heightPx: 1200 }, { id: "c", heightPx: 1000 },
+    ], 16, 1000);
+    expect(strip.slices.map(({ start, end, itemIds }) => [start, end, itemIds])).toEqual([
+      [0, 1000, ["a"]], [1000, 1100, ["a"]], [1116, 2116, ["b"]],
+      [2116, 2316, ["b"]], [2332, 3332, ["c"]],
+    ]);
   });
 });

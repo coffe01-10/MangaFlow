@@ -297,3 +297,19 @@ def test_export_node_reuses_identical_bundle_created_via_route(
     assert len(bundles) == 1
     assert bundles[0].id == route_bundle.id
     assert node_run.output_refs["export_id"] == route_bundle.id
+
+
+def test_export_node_rebuilds_missing_artifact(db_session, storage_root, monkeypatch):
+    from app.api.routes.exports import create_export
+
+    chapter = _seed_export_ready_chapter(db_session)["chapter"]
+    missing = create_export(chapter.id, ExportRequest(export_type="JSON"), db_session)
+    (storage_root / missing.storage_key).unlink()
+    node_run = _seed_export_node_run(db_session, monkeypatch, chapter)
+    job = db_session.get(GenerationJob, node_run.job_id)
+
+    execute_workflow_node(db_session, job)
+
+    result = db_session.get(ExportBundle, node_run.output_refs["export_id"])
+    assert result.id != missing.id
+    assert (storage_root / result.storage_key).is_file()

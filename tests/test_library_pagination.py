@@ -1,6 +1,9 @@
+import base64
+import json
 from time import perf_counter
 from uuid import uuid4
 
+import pytest
 from app.domain.states import Resolution
 from app.models import AssetCandidate, Chapter, GenerationBatch, MangaPage, PageCandidate, Panel
 from sqlalchemy import event, insert
@@ -77,6 +80,15 @@ def test_library_rejects_invalid_cursor(client):
     response = client.get(
         f"/api/v1/projects/{project['id']}/library?cursor=not-a-cursor"
     )
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("cursor_id", [None, "", 3, []])
+def test_library_rejects_cursor_without_string_batch_id(client, cursor_id):
+    project = client.post("/api/v1/projects", json={"name": "游标校验"}).json()
+    payload = json.dumps({"created_at": "2026-01-01T00:00:00", "id": cursor_id})
+    cursor = base64.urlsafe_b64encode(payload.encode()).decode()
+    response = client.get(f"/api/v1/projects/{project['id']}/library", params={"cursor": cursor})
     assert response.status_code == 422
 
 

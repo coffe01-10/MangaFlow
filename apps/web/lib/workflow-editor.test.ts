@@ -55,11 +55,35 @@ describe("workflow editor graph operations", () => {
     expect(resolveHandle("g", "a:out", [group])).toEqual({ nodeId: "a", handle: "out" });
     expect(nodes[0].hidden).toBeUndefined(); expect(edges[1].source).toBe("a");
     const expanded = projectGroups(nodes, edges, [{ ...group, collapsed: false }]);
+    expect(result.nodes[0]).toMatchObject({ width: 280, height: 180 });
+    expect(result.nodes[0].handles?.map(({ id, type }) => [id, type])).toEqual([
+      ["a:in", "target"], ["a:out", "source"], ["b:out", "source"],
+    ]);
+    expect(expanded.nodes[0]).toMatchObject({ width: 572, height: 234 });
+    expect(expanded.nodes[0].handles).toEqual([]);
     expect(expanded.edges.every((item) => !item.hidden)).toBe(true);
     expect(expanded.edges[1].source).toBe("a");
   });
   it("removes deleted members and empty groups", () => {
     expect(cleanGroups([group], [node("b")])[0].node_ids).toEqual(["b"]);
     expect(cleanGroups([group], [])).toEqual([]);
+  });
+  it("preserves node-order ports and exposes links between distinct collapsed groups", () => {
+    const nodes = [node("a"), node("b", 300), node("c", 600), node("d", 900)];
+    const edges = [edge("b", "c"), edge("a", "b"), edge("c", "d")];
+    const groups = [
+      { ...group, node_ids: ["b", "a", "deleted"] },
+      { ...group, id: "g2", node_ids: ["d", "c"] },
+    ];
+    const { nodes: rendered, edges: links } = projectGroups(nodes, edges, groups);
+    expect(rendered[0].data.group?.node_ids).toEqual(["b", "a"]);
+    expect(rendered.slice(0, 2).map(item => item.data.graphNode.inputs.map(port => port.id)))
+      .toEqual([["a:in"], ["c:in"]]);
+    expect(rendered.slice(0, 2).map(item => item.data.graphNode.outputs.map(port => port.id)))
+      .toEqual([["b:out"], ["d:out"]]);
+    expect(links[0]).toMatchObject({ source: "g", sourceHandle: "b:out", target: "g2", targetHandle: "c:in", hidden: false });
+    expect(links.slice(1).every(item => item.hidden)).toBe(true);
+    expect(projectGroups(nodes, [edge("b", "c"), edge("b", "a")], groups).nodes[0]
+      .data.graphNode.outputs.some(port => port.id === "b:out")).toBe(true);
   });
 });
