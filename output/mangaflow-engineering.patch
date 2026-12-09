@@ -1,0 +1,1312 @@
+--- a/apps/api/app/api/routes/exports.py
++++ b/apps/api/app/api/routes/exports.py
+@@ -21,7 +21,6 @@
+     ExportBundle,
+     GenerationRecord,
+     MangaPage,
+-    PageCandidate,
+     Project,
+     utcnow,
+ )
+@@ -34,7 +33,8 @@
+ )
+ from app.services.media import sanitize_stored_filename
+ from app.services.page_completion import (
+-    build_page_production_readiness,
++    load_chapter_production,
++    load_page_production,
+     production_error_detail,
+ )
+ 
+@@ -69,32 +69,24 @@
+     return path
+ 
+ 
++def _stored_export_path(root: Path, storage_key: str) -> Path | None:
++    root = root.resolve()
++    path = (root / storage_key).resolve()
++    return path if path.is_relative_to(root) and path.is_file() else None
++
++
+ def _selected_pages(db: Session, chapter: Chapter):
+-    pages = list(
+-        db.scalars(
+-            select(MangaPage)
+-            .where(MangaPage.chapter_id == chapter.id)
+-            .order_by(MangaPage.page_number)
+-        )
+-    )
++    pages = load_chapter_production(db, chapter.id)
+     if not pages:
+         raise HTTPException(status_code=409, detail="章节还没有页面规划")
+     result = []
+-    for page in pages:
+-        production = build_page_production_readiness(db, page)
+-        if not production.ready:
+-            detail = production_error_detail(production)
++    for entry in pages:
++        page, candidate, asset = entry.page, entry.candidate, entry.asset
++        if not entry.readiness.ready:
++            detail = production_error_detail(entry.readiness)
+             detail["message"] = f"第 {page.page_number} 页尚未达到生产通过状态"
+             detail["page_number"] = page.page_number
+             raise HTTPException(status_code=409, detail=detail)
+-        candidate = db.get(PageCandidate, page.selected_candidate_id)
+-        asset = (
+-            db.get(Asset, candidate.asset_id)
+-            if candidate and candidate.asset_id and candidate.deleted_at is None
+-            else None
+-        )
+-        if not asset or asset.deleted_at is not None:
+-            raise HTTPException(status_code=409, detail=f"第 {page.page_number} 页采用素材不存在")
+         result.append((page, candidate, asset))
+     return result
+ 
+@@ -111,17 +103,10 @@
+     # The owning chapter's project is the page's scope (issue #143), resolved
+     # the same way create_export derives the project.
+     ensure_project_scope(db, page, project_id, label="页面")
+-    production = build_page_production_readiness(db, page)
+-    if not production.ready:
+-        raise HTTPException(status_code=409, detail=production_error_detail(production))
+-    candidate = db.get(PageCandidate, page.selected_candidate_id)
+-    asset = (
+-        db.get(Asset, candidate.asset_id)
+-        if candidate and candidate.asset_id and candidate.deleted_at is None
+-        else None
+-    )
+-    if not asset or asset.deleted_at is not None:
+-        raise HTTPException(status_code=409, detail="页面采用素材不存在")
++    production = load_page_production(db, page)
++    if not production.readiness.ready:
++        raise HTTPException(status_code=409, detail=production_error_detail(production.readiness))
++    asset = production.asset
+     path = _asset_path(asset)
+     # The route path is fixed (…/export.png) but the delivered filename must
+     # match the actual bytes: webp/jpeg candidates delivered as .png break
+@@ -179,15 +164,13 @@
+ 
+     ``reuse_existing`` is a worker-side idempotency switch (default off, so
+     direct HTTP callers keep the historical one-row-per-POST behavior). The
+-    artifact path is deterministic given the selected candidate set, so an
+-    existing row with the same (chapter, export_type, storage_key) proves this
+-    exact artifact was already committed; it is returned as-is without
+-    rewriting the file or inserting a duplicate row. The workflow export node
++    artifact key starts with a token derived from the selected candidates and
++    export parameters. A matching bundle with an existing file is reused.
++    The workflow export node
+     passes True because lease-expiry reclaim and RQ redelivery re-execute the
+     node after a previous attempt already committed the bundle row but before
+-    the job completion CAS. The check-then-insert is not atomic: truly
+-    concurrent double-execution would still need a DB unique constraint on
+-    (chapter_id, export_type, storage_key), which requires a migration.
++    the job completion CAS. Concurrent retries can still create distinct
++    bundles because this lookup is not an atomic claim.
+     """
+     chapter = db.get(Chapter, chapter_id)
+     if not chapter or chapter.deleted_at is not None:
+@@ -219,20 +202,14 @@
+     if webtoon_params is not None:
+         token_material += f"|{webtoon_params.canonical()}"
+     token = hashlib.sha256(token_material.encode("utf-8")).hexdigest()[:12]
+-    # The artifact path is deterministic given the selected candidate set, so
+-    # it doubles as the idempotency key for worker-side re-execution.
+     destination = output_dir / {
+         "PNG": f"{token}-pages.zip",
+         "PDF": f"{token}-chapter.pdf",
+     }.get(payload.export_type, f"{token}-project.json")
+ 
+     if reuse_existing:
+-        # PNG/PDF/JSON artifacts carry a random serial between the token and
+-        # the extension, so an exact storage_key match never hits across
+-        # executions. The token prefix is content-addressed (selected
+-        # candidate set), which is the idempotency identity.
+         key_prefix = f"exports/{project.id}/{chapter.id}/{token}-"
+-        existing = db.scalar(
++        existing_bundles = db.scalars(
+             select(ExportBundle)
+             .where(
+                 ExportBundle.chapter_id == chapter.id,
+@@ -240,13 +217,10 @@
+                 ExportBundle.storage_key.like(f"{key_prefix}%"),
+             )
+             .order_by(ExportBundle.created_at.desc(), ExportBundle.id.desc())
+-            .limit(1)
+         )
+-        if existing is not None:
+-            # The committed row is the idempotency marker: it is only written
+-            # after the artifact has been renamed into place, so the file it
+-            # points at is complete.
+-            return existing
++        for existing in existing_bundles:
++            if _stored_export_path(settings.storage_root, existing.storage_key):
++                return existing
+ 
+     serial = f"{utcnow().strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:8]}"
+     if payload.export_type == "WEBTOON":
+@@ -436,9 +410,8 @@
+     if not bundle:
+         raise HTTPException(status_code=404, detail="导出记录不存在")
+     ensure_project_scope(db, bundle, project_id, label="导出记录")
+-    root = get_settings().storage_root.resolve()
+-    path = (root / bundle.storage_key).resolve()
+-    if not path.is_relative_to(root) or not path.is_file():
++    path = _stored_export_path(get_settings().storage_root, bundle.storage_key)
++    if path is None:
+         raise HTTPException(status_code=404, detail="导出文件不存在")
+     media_types = {
+         "PNG": "application/zip",
+--- a/apps/api/app/api/routes/projects.py
++++ b/apps/api/app/api/routes/projects.py
+@@ -1,5 +1,5 @@
+ from fastapi import APIRouter, Depends, HTTPException, Query, status
+-from sqlalchemy import case, func, select, update
++from sqlalchemy import and_, case, func, or_, select, update
+ from sqlalchemy.orm import Session
+ 
+ from app.api.helpers import reject_required_nulls
+@@ -38,6 +38,7 @@
+     credential_source_for_protocol,
+     environment_credentials_ready,
+ )
++from app.services.job_service import ACTIVE_JOB_STATUSES
+ from app.services.model_availability import count_available_catalog_models
+ from app.settings_schemas import ProjectSummaryRead
+ 
+@@ -135,28 +136,34 @@
+             projects=[],
+         )
+ 
+-    project_ids = [project.id for project in projects]
+-    chapter_rows = list(
+-        db.execute(
+-            select(Chapter.id, Chapter.project_id).where(
+-                Chapter.project_id.in_(project_ids), Chapter.deleted_at.is_(None)
+-            )
+-        )
+-    )
+-    project_by_chapter = {row.id: row.project_id for row in chapter_rows}
+-    chapter_ids = list(project_by_chapter)
+-    pages = (
+-        list(db.scalars(select(MangaPage).where(MangaPage.chapter_id.in_(chapter_ids))))
+-        if chapter_ids
+-        else []
+-    )
+-    selected_ids = [page.selected_candidate_id for page in pages if page.selected_candidate_id]
+-    selected_candidates = {
+-        candidate.id: candidate
+-        for candidate in (
+-            db.scalars(select(PageCandidate).where(PageCandidate.id.in_(selected_ids)))
+-            if selected_ids
+-            else []
++    active_projects = select(Project.id).where(Project.deleted_at.is_(None))
++    stale = and_(
++        PageCandidate.id.is_not(None),
++        PageCandidate.based_on_storyboard_version.is_distinct_from(MangaPage.storyboard_version),
++    )
++    needs_review = or_(
++        MangaPage.continuity_status.in_({"NEEDS_REVIEW", "NEEDS_RECHECK"}),
++        and_(
++            stale,
++            MangaPage.selected_candidate_ack_version.is_distinct_from(MangaPage.storyboard_version),
++        ),
++    )
++    chapter_stats = {
++        row.project_id: row
++        for row in db.execute(
++            select(
++                Chapter.project_id,
++                func.count(Chapter.id.distinct()).label("chapter_count"),
++                func.count(MangaPage.id).label("page_count"),
++                func.count().filter(MangaPage.selected_candidate_id != "").label("selected_count"),
++                func.count().filter(needs_review).label("review_count"),
++                func.count().filter(stale).label("stale_count"),
++            )
++            .select_from(Chapter)
++            .outerjoin(MangaPage, MangaPage.chapter_id == Chapter.id)
++            .outerjoin(PageCandidate, PageCandidate.id == MangaPage.selected_candidate_id)
++            .where(Chapter.project_id.in_(active_projects), Chapter.deleted_at.is_(None))
++            .group_by(Chapter.project_id)
+         )
+     }
+     candidate_counts = dict(
+@@ -164,71 +171,33 @@
+             select(GenerationBatch.project_id, func.count(PageCandidate.id))
+             .join(PageCandidate, PageCandidate.batch_id == GenerationBatch.id)
+             .where(
+-                GenerationBatch.project_id.in_(project_ids),
++                GenerationBatch.project_id.in_(active_projects),
+                 PageCandidate.deleted_at.is_(None),
+             )
+             .group_by(GenerationBatch.project_id)
+         ).all()
+     )
+-    job_rows = list(
+-        db.execute(
+-            select(GenerationJob.project_id, GenerationJob.status, func.count(GenerationJob.id))
+-            .where(GenerationJob.project_id.in_(project_ids))
+-            .group_by(GenerationJob.project_id, GenerationJob.status)
+-        )
+-    )
+-
+-    pending_statuses = {
+-        JobStatus.WAITING,
+-        JobStatus.QUEUED,
+-        JobStatus.PREPARING,
+-        JobStatus.UPLOADING_REFERENCES,
+-        JobStatus.GENERATING,
+-        JobStatus.OCR_CHECKING,
+-        JobStatus.CONSISTENCY_CHECKING,
+-        JobStatus.REPAIRING,
++    job_stats = {
++        row.project_id: row
++        for row in db.execute(
++            select(
++                GenerationJob.project_id,
++                func.count().filter(GenerationJob.status.in_(ACTIVE_JOB_STATUSES)).label("pending"),
++                func.count().filter(GenerationJob.status == JobStatus.FAILED).label("failed"),
++            )
++            .where(GenerationJob.project_id.in_(active_projects))
++            .group_by(GenerationJob.project_id)
++        )
+     }
+-    chapters_by_project: dict[str, int] = {project_id: 0 for project_id in project_ids}
+-    pages_by_project: dict[str, list[MangaPage]] = {project_id: [] for project_id in project_ids}
+-    jobs_by_project: dict[str, dict[str, int]] = {
+-        project_id: {"pending": 0, "failed": 0} for project_id in project_ids
+-    }
+-    for row in chapter_rows:
+-        chapters_by_project[row.project_id] += 1
+-    for page in pages:
+-        pages_by_project[project_by_chapter[page.chapter_id]].append(page)
+-    for project_id, job_status, count in job_rows:
+-        if job_status in pending_statuses:
+-            jobs_by_project[project_id]["pending"] += count
+-        elif job_status == JobStatus.FAILED:
+-            jobs_by_project[project_id]["failed"] += count
+ 
+     items: list[ProjectDashboardItem] = []
+     for project in projects:
+-        project_pages = pages_by_project[project.id]
+-        selected_page_count = sum(bool(page.selected_candidate_id) for page in project_pages)
+-        stale_selected_page_count = 0
+-        review_page_ids: set[str] = set()
+-        for page in project_pages:
+-            if page.continuity_status in {"NEEDS_REVIEW", "NEEDS_RECHECK"}:
+-                review_page_ids.add(page.id)
+-            selected = selected_candidates.get(page.selected_candidate_id or "")
+-            selected_is_stale = bool(
+-                selected
+-                and (
+-                    selected.based_on_storyboard_version is None
+-                    or selected.based_on_storyboard_version != page.storyboard_version
+-                )
+-            )
+-            if selected_is_stale:
+-                stale_selected_page_count += 1
+-                if page.selected_candidate_ack_version != page.storyboard_version:
+-                    review_page_ids.add(page.id)
+-
+-        chapter_count = chapters_by_project[project.id]
+-        page_count = len(project_pages)
+-        candidate_count = candidate_counts.get(project.id, 0)
+-        job_counts = jobs_by_project[project.id]
++        chapter = chapter_stats.get(project.id)
++        jobs = job_stats.get(project.id)
++        chapter_count, page_count, selected_count, review_count, stale_count = (
++            chapter[1:] if chapter else (0, 0, 0, 0, 0)
++        )
++        pending_count, failed_count = (jobs.pending, jobs.failed) if jobs else (0, 0)
+         if not chapter_count:
+             next_action = DashboardNextAction(
+                 section="source", label="导入第一章", reason="项目还没有原作章节"
+@@ -237,19 +206,19 @@
+             next_action = DashboardNextAction(
+                 section="storyboard", label="创建分页分镜", reason="章节尚未规划漫画页面"
+             )
+-        elif review_page_ids:
++        elif review_count:
+             next_action = DashboardNextAction(
+                 section="storyboard",
+-                label=f"复查 {len(review_page_ids)} 页",
++                label=f"复查 {review_count} 页",
+                 reason="分镜或已采用候选需要确认",
+             )
+-        elif selected_page_count < page_count:
++        elif selected_count < page_count:
+             next_action = DashboardNextAction(
+                 section="generate",
+                 label="继续生成",
+-                reason=f"还有 {page_count - selected_page_count} 页未采用候选",
+-            )
+-        elif job_counts["failed"]:
++                reason=f"还有 {page_count - selected_count} 页未采用候选",
++            )
++        elif failed_count:
+             next_action = DashboardNextAction(
+                 section="jobs", label="处理失败任务", reason="任务中心存在失败记录"
+             )
+@@ -263,12 +232,12 @@
+                 project=ProjectRead.model_validate(project),
+                 chapter_count=chapter_count,
+                 page_count=page_count,
+-                selected_page_count=selected_page_count,
+-                review_page_count=len(review_page_ids),
+-                stale_selected_page_count=stale_selected_page_count,
+-                candidate_count=candidate_count,
+-                pending_job_count=job_counts["pending"],
+-                failed_job_count=job_counts["failed"],
++                selected_page_count=selected_count,
++                review_page_count=review_count,
++                stale_selected_page_count=stale_count,
++                candidate_count=candidate_counts.get(project.id, 0),
++                pending_job_count=pending_count,
++                failed_job_count=failed_count,
+                 next_action=next_action,
+             )
+         )
+@@ -290,17 +259,6 @@
+ def get_project_summary(project_id: str, db: Session = Depends(get_db)) -> ProjectSummaryRead:
+     """Return the small, shared project shell payload in one database round trip."""
+ 
+-    pending_statuses = (
+-        JobStatus.WAITING,
+-        JobStatus.QUEUED,
+-        JobStatus.PREPARING,
+-        JobStatus.UPLOADING_REFERENCES,
+-        JobStatus.GENERATING,
+-        JobStatus.OCR_CHECKING,
+-        JobStatus.CONSISTENCY_CHECKING,
+-        JobStatus.REPAIRING,
+-    )
+-
+     chapter_count = (
+         select(func.count(Chapter.id))
+         .where(Chapter.project_id == Project.id, Chapter.deleted_at.is_(None))
+@@ -354,7 +312,7 @@
+         select(func.count(GenerationJob.id))
+         .where(
+             GenerationJob.project_id == Project.id,
+-            GenerationJob.status.in_(pending_statuses),
++            GenerationJob.status.in_(ACTIVE_JOB_STATUSES),
+         )
+         .correlate(Project)
+         .scalar_subquery()
+--- a/apps/api/app/api/routes/workflow/library.py
++++ b/apps/api/app/api/routes/workflow/library.py
+@@ -130,7 +130,9 @@
+             payload = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")))
+             cursor_time = datetime.fromisoformat(payload["created_at"])
+             cursor_id = payload["id"]
+-        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
++            if not isinstance(cursor_id, str) or not cursor_id:
++                raise ValueError("invalid batch id")
++        except (ValueError, KeyError, TypeError) as error:
+             raise HTTPException(status_code=422, detail="素材库游标无效") from error
+         batch_query = batch_query.where(
+             or_(
+--- a/apps/api/app/api/routes/workflow/pages.py
++++ b/apps/api/app/api/routes/workflow/pages.py
+@@ -9,7 +9,6 @@
+ from app.config import get_settings
+ from app.database import get_db
+ from app.models import (
+-    Asset,
+     Chapter,
+     GenerationBatch,
+     MangaPage,
+@@ -30,6 +29,7 @@
+ from app.services.page_completion import (
+     build_chapter_production_readiness,
+     build_page_production_readiness,
++    load_chapter_production,
+ )
+ from app.services.page_readiness import build_page_readiness
+ 
+@@ -108,38 +108,10 @@
+     if not chapter or chapter.deleted_at is not None:
+         raise HTTPException(status_code=404, detail="章节不存在")
+     ensure_project_scope(db, chapter, project_id, label="章节")
+-    pages = list(
+-        db.scalars(
+-            select(MangaPage)
+-            .where(MangaPage.chapter_id == chapter_id)
+-            .order_by(MangaPage.page_number, MangaPage.revision_no)
+-        )
+-    )
+-    states = {
+-        entry.page_id: entry
+-        for entry in build_chapter_production_readiness(db, chapter).pages
+-    }
+-    candidate_ids = {
+-        entry.selected_candidate_id
+-        for entry in states.values()
+-        if entry.ready and entry.selected_candidate_id
+-    }
+-    candidates = {
+-        candidate.id: candidate
+-        for candidate in db.scalars(
+-            select(PageCandidate).where(PageCandidate.id.in_(candidate_ids))
+-        )
+-    } if candidate_ids else {}
+-    asset_ids = {candidate.asset_id for candidate in candidates.values() if candidate.asset_id}
+-    assets = {
+-        asset.id: asset
+-        for asset in db.scalars(select(Asset).where(Asset.id.in_(asset_ids)))
+-    } if asset_ids else {}
+     items: list[MobilePreviewPageRead] = []
+-    for page in pages:
+-        entry = states[page.id]
+-        candidate = candidates.get(entry.selected_candidate_id) if entry.ready else None
+-        asset = assets.get(candidate.asset_id) if candidate and candidate.asset_id else None
++    for production in load_chapter_production(db, chapter_id):
++        page, entry = production.page, production.readiness
++        asset = production.asset if entry.ready else None
+         items.append(
+             MobilePreviewPageRead(
+                 page_id=page.id,
+--- a/apps/api/app/services/manga_export.py
++++ b/apps/api/app/services/manga_export.py
+@@ -99,7 +99,7 @@
+     if not src_width or not src_height or src_width <= 0 or src_height <= 0:
+         # 契约 §7：尺寸缺失是素材数据缺陷（409），不是参数错误（422）。
+         raise WebtoonExportError("采用素材缺少尺寸信息，无法条漫导出", status_code=409)
+-    return round(src_height * target_width / src_width)
++    return max(1, (src_height * target_width + src_width // 2) // src_width)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -134,14 +134,12 @@
+     for index, height in enumerate(heights):
+         top = cursor
+         bottom = top + height
+-        if top > slice_start and bottom - slice_start > max_slice_height:
++        if parts and bottom - slice_start > max_slice_height:
+             _flush_slice(slices, parts, gap_px)
+             parts = []
++        if not parts:
+             slice_start = top
+         if height > max_slice_height:
+-            if parts:
+-                _flush_slice(slices, parts, gap_px)
+-                parts = []
+             offset = 0
+             while offset < height:
+                 seg = min(max_slice_height, height - offset)
+@@ -154,7 +152,6 @@
+                     )
+                 )
+                 offset += seg
+-            slice_start = bottom
+         else:
+             parts.append(SlicePart(index, 0, height))
+         cursor = bottom + gap_px
+--- a/apps/api/app/services/page_completion.py
++++ b/apps/api/app/services/page_completion.py
+@@ -1,5 +1,8 @@
+-from sqlalchemy import case, select
+-from sqlalchemy.orm import Session
++from collections import defaultdict
++from dataclasses import dataclass
++
++from sqlalchemy import and_, case, func, select
++from sqlalchemy.orm import Session, defer
+ 
+ from app.models import Asset, Chapter, InspectionResult, MangaPage, PageCandidate
+ from app.schemas import (
+@@ -26,6 +29,15 @@
+ PASSING_QUALITY_OUTCOMES = {"MATCH", "PASS", "ACCEPTABLE"}
+ 
+ 
++def _inspection_order():
++    return (
++        InspectionResult.created_at.desc(),
++        # Conflicting results with the same timestamp fail closed.
++        case((InspectionResult.outcome.in_(PASSING_QUALITY_OUTCOMES), 1), else_=0),
++        InspectionResult.id.desc(),
++    )
++
++
+ def latest_inspections_by_category(
+     db: Session, candidate_id: str, storyboard_version: int
+ ) -> dict[str, InspectionResult]:
+@@ -36,12 +48,7 @@
+                 InspectionResult.candidate_id == candidate_id,
+                 InspectionResult.storyboard_version == storyboard_version,
+             )
+-            .order_by(
+-                InspectionResult.created_at.desc(),
+-                # UUID order is not chronology. Conflicting equal-time results fail closed.
+-                case((InspectionResult.outcome.in_(PASSING_QUALITY_OUTCOMES), 1), else_=0),
+-                InspectionResult.id.desc(),
+-            )
++            .order_by(*_inspection_order())
+         )
+     )
+     latest: dict[str, InspectionResult] = {}
+@@ -69,13 +76,43 @@
+     db: Session,
+     page: MangaPage,
+ ) -> PageProductionReadinessRead:
++    return load_page_production(db, page).readiness
++
++
++@dataclass(frozen=True)
++class PageProduction:
++    page: MangaPage
++    candidate: PageCandidate | None
++    asset: Asset | None
++    readiness: PageProductionReadinessRead
++
++
++def load_page_production(db: Session, page: MangaPage) -> PageProduction:
+     candidate = (
+-        db.get(PageCandidate, page.selected_candidate_id)
+-        if page.selected_candidate_id
+-        else None
+-    )
++        db.get(PageCandidate, page.selected_candidate_id) if page.selected_candidate_id else None
++    )
++    if candidate is not None and candidate.page_id != page.id:
++        candidate = None
++    asset = None
++    outcomes = {}
++    if candidate and candidate.deleted_at is None and candidate.is_selected:
++        asset = db.get(Asset, candidate.asset_id) if candidate.asset_id else None
++        outcomes = {
++            category: row.outcome
++            for category, row in latest_inspections_by_category(
++                db, candidate.id, page.storyboard_version
++            ).items()
++        }
++    return PageProduction(page, candidate, asset, _page_readiness(page, candidate, asset, outcomes))
++
++
++def _page_readiness(
++    page: MangaPage,
++    candidate: PageCandidate | None,
++    asset: Asset | None,
++    outcomes: dict[str, str],
++) -> PageProductionReadinessRead:
+     blockers: list[ProductionBlocker] = []
+-
+     if not candidate or candidate.deleted_at is not None or not candidate.is_selected:
+         blockers.append(
+             _block(
+@@ -85,7 +122,6 @@
+             )
+         )
+     else:
+-        asset = db.get(Asset, candidate.asset_id) if candidate.asset_id else None
+         if not asset or asset.deleted_at is not None:
+             blockers.append(
+                 _block(
+@@ -104,20 +140,18 @@
+                     candidate.id,
+                 )
+             )
+-        latest = latest_inspections_by_category(db, candidate.id, page.storyboard_version)
+         # A failing row blocks for every gated category (including PRESENCE
+         # when it exists); only the five original categories are REQUIRED to
+         # exist, so legacy five-category candidates stay ready (#164).
+         failed = [
+             category
+             for category in GATED_QUALITY_CATEGORIES
+-            if category in latest
+-            and latest[category].outcome not in PASSING_QUALITY_OUTCOMES
++            if category in outcomes and outcomes[category] not in PASSING_QUALITY_OUTCOMES
+         ]
+         missing = [
+             category
+             for category in REQUIRED_QUALITY_CATEGORIES
+-            if category not in latest
++            if category not in outcomes
+         ]
+         if failed or candidate.status == "NEEDS_REVIEW" or page.continuity_status == "NEEDS_REVIEW":
+             blockers.append(
+@@ -149,7 +183,7 @@
+         state = "NEEDS_REPAIR"
+     elif any(item.code == "STORYBOARD_VERSION_UNCONFIRMED" for item in blockers):
+         state = "STALE"
+-    elif candidate:
++    elif blockers[0].code != "CANDIDATE_NOT_SELECTED":
+         state = "AWAITING_INSPECTION"
+     else:
+         state = "AWAITING_SELECTION"
+@@ -176,14 +210,7 @@
+     db: Session,
+     chapter: Chapter,
+ ) -> ChapterProductionReadinessRead:
+-    pages = list(
+-        db.scalars(
+-            select(MangaPage)
+-            .where(MangaPage.chapter_id == chapter.id)
+-            .order_by(MangaPage.page_number)
+-        )
+-    )
+-    states = [build_page_production_readiness(db, page) for page in pages]
++    states = [entry.readiness for entry in load_chapter_production(db, chapter.id)]
+     ready_pages = sum(item.ready for item in states)
+     return ChapterProductionReadinessRead(
+         chapter_id=chapter.id,
+@@ -192,3 +219,70 @@
+         ready_pages=ready_pages,
+         pages=states,
+     )
++
++
++def load_chapter_production(db: Session, chapter_id: str) -> list[PageProduction]:
++    selection = and_(
++        PageCandidate.id == MangaPage.selected_candidate_id,
++        PageCandidate.page_id == MangaPage.id,
++    )
++    rows = db.execute(
++        select(MangaPage, PageCandidate, Asset)
++        .select_from(MangaPage)
++        .outerjoin(PageCandidate, selection)
++        .outerjoin(Asset, Asset.id == PageCandidate.asset_id)
++        .options(defer(PageCandidate.prompt_snapshot))
++        .where(MangaPage.chapter_id == chapter_id)
++        .order_by(MangaPage.page_number, MangaPage.revision_no)
++    ).all()
++    outcomes: dict[tuple[str, int], dict[str, str]] = defaultdict(dict)
++    if any(
++        candidate and candidate.deleted_at is None and candidate.is_selected
++        for _, candidate, _ in rows
++    ):
++        ranked = (
++            select(
++                InspectionResult.candidate_id,
++                InspectionResult.storyboard_version,
++                InspectionResult.category,
++                InspectionResult.outcome,
++                func.row_number().over(
++                    partition_by=(MangaPage.id, InspectionResult.category),
++                    order_by=_inspection_order(),
++                ).label("rank"),
++            )
++            .select_from(MangaPage)
++            .join(PageCandidate, selection)
++            .join(InspectionResult, InspectionResult.candidate_id == PageCandidate.id)
++            .where(
++                MangaPage.chapter_id == chapter_id,
++                PageCandidate.deleted_at.is_(None),
++                PageCandidate.is_selected.is_(True),
++                InspectionResult.storyboard_version == MangaPage.storyboard_version,
++                InspectionResult.category.in_(GATED_QUALITY_CATEGORIES),
++            )
++            .subquery()
++        )
++        for candidate_id, version, category, outcome in db.execute(
++            select(
++                ranked.c.candidate_id,
++                ranked.c.storyboard_version,
++                ranked.c.category,
++                ranked.c.outcome,
++            ).where(ranked.c.rank == 1)
++        ):
++            outcomes[candidate_id, version][category] = outcome
++    return [
++        PageProduction(
++            page,
++            candidate,
++            asset,
++            _page_readiness(
++                page,
++                candidate,
++                asset,
++                outcomes.get((page.selected_candidate_id, page.storyboard_version), {}),
++            ),
++        )
++        for page, candidate, asset in rows
++    ]
+--- a/apps/api/app/services/workflow_engine/scope.py
++++ b/apps/api/app/services/workflow_engine/scope.py
+@@ -28,23 +28,18 @@
+     if any(item not in node_ids for item in [*start_ids, *stop_ids]):
+         raise ValueError("运行范围包含不存在的节点")
+     outgoing: dict[str, list[str]] = defaultdict(list)
++    incoming = {edge.target_node for edge in graph.edges}
++    stops = set(stop_ids)
+     for edge in graph.edges:
+         outgoing[edge.source_node].append(edge.target_node)
+     selected: set[str] = set()
+-    queue = deque(
+-        start_ids
+-        or [
+-            node.id
+-            for node in graph.nodes
+-            if not any(edge.target_node == node.id for edge in graph.edges)
+-        ]
+-    )
++    queue = deque(start_ids or [node.id for node in graph.nodes if node.id not in incoming])
+     while queue:
+         item = queue.popleft()
+         if item in selected:
+             continue
+         selected.add(item)
+-        if item not in stop_ids:
++        if item not in stops:
+             queue.extend(outgoing[item])
+     return selected
+ 
+--- a/apps/desktop/native/Views/WorkflowView.cs
++++ b/apps/desktop/native/Views/WorkflowView.cs
+@@ -938,11 +938,12 @@
+         edgePaths.Clear();
+         // 选中键可能指向已被 Undo/删节点移除的边，重建前先收敛掉悬空引用
+         if (selectedEdgeKey != null && edges.All(e => EdgeKey(e) != selectedEdgeKey)) selectedEdgeKey = null;
++        var nodesById = new Dictionary<string, WorkflowNode>(nodes.Count, StringComparer.Ordinal);
++        foreach (var node in nodes) nodesById.TryAdd(node.Id, node);
+         foreach (var edge in edges)
+         {
+-            var from = nodes.FirstOrDefault(n => n.Id == edge.Source);
+-            var to = nodes.FirstOrDefault(n => n.Id == edge.Target);
+-            if (from == null || to == null) continue;
++            if (!nodesById.TryGetValue(edge.Source, out var from)
++                || !nodesById.TryGetValue(edge.Target, out var to)) continue;
+             var geometry = EdgeGeometry(from, edge.SourcePort, to, edge.TargetPort);
+             if (geometry == null) continue;   // 端口 id 漂移（P3b）：宁可少画不可画错
+             var curve = new System.Windows.Shapes.Path
+--- a/apps/web/components/project-workspace/mobile-preview.tsx
++++ b/apps/web/components/project-workspace/mobile-preview.tsx
+@@ -118,7 +118,7 @@
+           <button
+             type="button"
+             className="mobile-preview-export"
+-            disabled={exportPending || !preview.data || blockedCount > 0}
++            disabled={exportPending || pages.length === 0 || blockedCount > 0}
+             title={blockedCount > 0 ? "存在未达标页面，达到生产通过后才能导出条漫包" : "按当前参数生成条漫 ZIP"}
+             onClick={() =>
+               onExport({
+@@ -141,9 +141,8 @@
+         <div className="mobile-preview-stage">
+           <div className="mobile-preview-device" style={{ width: viewportWidth }}>
+             <div className="mobile-preview-strip" style={{ height: stripDisplayHeight }}>
+-              {pages.map((page) => {
+-                const layout = strip.items.find((item) => item.id === page.page_id);
+-                if (!layout) return null;
++              {pages.map((page, index) => {
++                const layout = strip.items[index];
+                 return (
+                   <PreviewSlot
+                     key={page.page_id}
+--- a/apps/web/components/workflow-studio.tsx
++++ b/apps/web/components/workflow-studio.tsx
+@@ -67,7 +67,7 @@
+ import { WorkflowDialog } from "./workflow-dialog";
+ import { COLLECT_COMMANDS, OPEN_COMMANDS, type StudioCommand } from "./command-palette";
+ import {
+-  arrangeNodes, cleanGroups, duplicateNodes, elapsed, groupBounds, insertNode, matchingPorts,
++  arrangeNodes, cleanGroups, duplicateNodes, elapsed, groupBounds, groupPortY, insertNode, matchingPorts,
+   projectGroups, readLocalList, resolveHandle,
+   type Arrangement, type InsertContext, type SavedTemplate, type StudioNode, type StudioNodeData, type StudioEdge,
+ } from "@/lib/workflow-editor";
+@@ -135,7 +135,7 @@
+     <header style={{ borderColor: group.color }}><strong>{group.name}</strong><button className="nodrag nopan" onClick={() => toggle(group.id)} aria-label={`${group.collapsed ? "展开" : "折叠"}分组 ${group.name}`}>{group.collapsed ? "+" : "−"}</button></header>
+     <p>{group.node_ids.length} 个节点{data.runStatus ? ` · ${statusLabel[data.runStatus] ?? data.runStatus}` : ""}</p>
+     {group.collapsed && <div className={styles.groupPorts}>{(["inputs", "outputs"] as const).map((direction) => <div key={direction}>{data.graphNode[direction].map((port, index) => <label key={port.id}>
+-      <Handle type={direction === "inputs" ? "target" : "source"} id={port.id} position={direction === "inputs" ? Position.Left : Position.Right} style={{ top: 100 + index * 40 }} />
++      <Handle type={direction === "inputs" ? "target" : "source"} id={port.id} position={direction === "inputs" ? Position.Left : Position.Right} style={{ top: groupPortY(index) }} />
+       <span title={port.label}>{port.label}</span>
+     </label>)}</div>)}</div>}
+   </section>;
+@@ -936,7 +936,7 @@
+   const projected = useMemo(() => {
+     const running = new Set(displayedRun?.node_runs.filter((item) => item.status === "RUNNING").map((item) => item.node_id));
+     const result = projectGroups(renderedNodes, edges.map((edge) => ({ ...edge, animated: running.has(edge.target), className: running.has(edge.target) ? styles.activeEdge : undefined })), groups);
+-    return result;
++    return { ...result, edges: result.edges.filter((edge) => !edge.hidden) };
+   }, [renderedNodes, edges, groups, displayedRun]);
+   const toggleGroup = useCallback((id: string) => {
+     record(); setGroups((items) => items.map((group) => group.id === id ? { ...group, collapsed: !group.collapsed } : group)); scheduleSave();
+--- a/apps/web/lib/mobile-preview.ts
++++ b/apps/web/lib/mobile-preview.ts
+@@ -43,7 +43,7 @@
+   targetWidth: number,
+ ): number {
+   if (width && height && width > 0 && height > 0) {
+-    return Math.round((height * targetWidth) / width);
++    return Math.max(1, Math.round((height * targetWidth) / width));
+   }
+   return Math.round((targetWidth * 4) / 3);
+ }
+@@ -78,9 +78,9 @@
+ 
+   let sliceStart = 0;
+   let sliceItems: string[] = [];
+-  tops.forEach((entry) => {
++  tops.forEach((entry, index) => {
+     const bottom = entry.top + entry.height;
+-    if (entry.top > sliceStart && bottom - sliceStart > maxSlicePx) {
++    if (sliceItems.length && bottom - sliceStart > maxSlicePx) {
+       slices.push({
+         index: slices.length + 1,
+         start: sliceStart,
+@@ -105,7 +105,7 @@
+         });
+         offset += seg;
+       }
+-      sliceStart = bottom;
++      sliceStart = tops[index + 1]?.top ?? bottom;
+       sliceItems = [];
+       return;
+     }
+--- a/apps/web/lib/workflow-editor.ts
++++ b/apps/web/lib/workflow-editor.ts
+@@ -1,4 +1,4 @@
+-import type { Edge, Node } from "@xyflow/react";
++import { Position, type Edge, type Node } from "@xyflow/react";
+ import type { WorkflowGraph, WorkflowGraphNode, WorkflowGroup, WorkflowNodeRun, WorkflowNodeType } from "./api";
+ 
+ export type StudioNodeData = {
+@@ -11,6 +11,9 @@
+ export type StudioNode = Node<StudioNodeData, "mangaNode" | "flowGroup">;
+ export type StudioEdge = Edge<{ sourcePort: string; targetPort: string }>;
+ export type Arrangement = "left" | "right" | "top" | "bottom" | "horizontal" | "vertical";
++
++const GROUP_WIDTH = 280;
++export const groupPortY = (index: number) => 100 + 40 * index;
+ 
+ export const EMPTY_CONFIG: WorkflowGraphNode["config"] = {
+   model_alias: null, prompt_template: "", system_instruction: "", temperature: 0.2,
+@@ -72,7 +75,11 @@
+ }
+ 
+ export function groupBounds(group: WorkflowGroup, nodes: StudioNode[]) {
+-  const members = nodes.filter((node) => group.node_ids.includes(node.id));
++  const ids = new Set(group.node_ids);
++  return boundsOfMembers(nodes.filter((node) => ids.has(node.id)));
++}
++
++function boundsOfMembers(members: StudioNode[]) {
+   const x = Math.min(...members.map((node) => node.position.x)) - 24;
+   const y = Math.min(...members.map((node) => node.position.y)) - 56;
+   return { x, y,
+@@ -89,43 +96,75 @@
+ }
+ 
+ export function projectGroups(nodes: StudioNode[], edges: StudioEdge[], groups: WorkflowGroup[]) {
+-  const collapsed = new Map<string, string>();
++  const activeGroups = cleanGroups(groups, nodes);
++  const groupByNode = new Map<string, WorkflowGroup>();
++  const membersByGroup = new Map<string, StudioNode[]>();
++  for (const group of activeGroups) {
++    membersByGroup.set(group.id, []);
++    for (const id of group.node_ids) groupByNode.set(id, group);
++  }
++  for (const node of nodes) {
++    const group = groupByNode.get(node.id);
++    if (group) membersByGroup.get(group.id)!.push(node);
++  }
++
++  // A group exposes its unused ports and ports linked outside the group.
++  const incomingPorts = new Map<string, boolean>();
++  const outgoingPorts = new Map<string, boolean>();
++  const projectedEdges = edges.map((edge) => {
++    const source = groupByNode.get(edge.source);
++    const target = groupByNode.get(edge.target);
++    const sourcePort = `${edge.source}:${edge.sourceHandle}`;
++    const targetPort = `${edge.target}:${edge.targetHandle}`;
++    const crossesBoundary = source !== target;
++    if (source) outgoingPorts.set(sourcePort, crossesBoundary || outgoingPorts.get(sourcePort) === true);
++    if (target) incomingPorts.set(targetPort, crossesBoundary || incomingPorts.get(targetPort) === true);
++    return { ...edge, hidden: Boolean(source?.collapsed && source === target),
++      source: source?.collapsed ? source.id : edge.source,
++      target: target?.collapsed ? target.id : edge.target,
++      sourceHandle: source?.collapsed ? sourcePort : edge.sourceHandle,
++      targetHandle: target?.collapsed ? targetPort : edge.targetHandle,
++    };
++  });
++
+   const groupNodes: StudioNode[] = [];
+-  for (const group of cleanGroups(groups, nodes)) {
+-    const bounds = groupBounds(group, nodes);
+-    const members = nodes.filter((node) => group.node_ids.includes(node.id));
+-    const memberIds = new Set(group.node_ids);
+-    if (group.collapsed) group.node_ids.forEach((id) => collapsed.set(id, group.id));
+-    const ports = (direction: "inputs" | "outputs") => members.flatMap((node) => node.data.graphNode[direction]
+-      .filter((port) => {
+-        const links = edges.filter((edge) => direction === "inputs"
+-          ? edge.target === node.id && edge.targetHandle === port.id
+-          : edge.source === node.id && edge.sourceHandle === port.id);
+-        return !links.length || links.some((edge) => !memberIds.has(direction === "inputs" ? edge.source : edge.target));
+-      })
+-      .map((port) => ({ ...port, id: `${node.id}:${port.id}`, label: `${node.data.graphNode.name} · ${port.label}` })));
++  for (const group of activeGroups) {
++    const members = membersByGroup.get(group.id)!;
++    const bounds = boundsOfMembers(members);
++    const ports = (direction: "inputs" | "outputs") => {
++      const linkedPorts = direction === "inputs" ? incomingPorts : outgoingPorts;
++      return members.flatMap((node) => node.data.graphNode[direction]
++        .filter((port) => linkedPorts.get(`${node.id}:${port.id}`) !== false)
++        .map((port) => ({ ...port, id: `${node.id}:${port.id}`, label: `${node.data.graphNode.name} · ${port.label}` })));
++    };
+     const statuses = members.map((node) => node.data.runStatus);
+     const runStatus = statuses.includes("FAILED") ? "FAILED" : statuses.includes("RUNNING") ? "RUNNING"
+       : statuses.every((status) => status === "COMPLETED" || status === "SKIPPED") ? "COMPLETED"
+       : statuses.find(Boolean);
++    const groupInputs = ports("inputs");
++    const groupOutputs = ports("outputs");
+     groupNodes.push({ id: group.id, type: "flowGroup", position: { x: bounds.x, y: bounds.y },
+       selected: false, zIndex: group.collapsed ? 1 : -1,
+-      style: { width: group.collapsed ? 280 : bounds.width, height: group.collapsed ? undefined : bounds.height },
++      // Controlled group nodes are synthetic, so their measured dimensions are not saved.
++      width: group.collapsed ? GROUP_WIDTH : Math.max(GROUP_WIDTH, bounds.width),
++      height: group.collapsed ? groupPortY(Math.max(groupInputs.length, groupOutputs.length)) : bounds.height,
++      handles: group.collapsed ? [
++        ...groupInputs.map((port, index) => ({
++          id: port.id, type: "target" as const, position: Position.Left, x: 0, y: groupPortY(index),
++        })),
++        ...groupOutputs.map((port, index) => ({
++          id: port.id, type: "source" as const, position: Position.Right, x: GROUP_WIDTH, y: groupPortY(index),
++        })),
++      ] : [],
+       data: { group, membersSelected: members.every((node) => node.selected), runStatus, graphNode: {
+         id: group.id, type: "group", name: group.name, position: bounds,
+-        inputs: ports("inputs"), outputs: ports("outputs"), config: EMPTY_CONFIG,
++        inputs: groupInputs, outputs: groupOutputs, config: EMPTY_CONFIG,
+       } },
+     });
+   }
+   return {
+-    nodes: [...groupNodes, ...nodes.map((node) => ({ ...node, hidden: collapsed.has(node.id) }))],
+-    edges: edges.map((edge) => {
+-      const source = collapsed.get(edge.source), target = collapsed.get(edge.target);
+-      return { ...edge, hidden: Boolean(source && source === target),
+-        source: source ?? edge.source, target: target ?? edge.target,
+-        sourceHandle: source ? `${edge.source}:${edge.sourceHandle}` : edge.sourceHandle,
+-        targetHandle: target ? `${edge.target}:${edge.targetHandle}` : edge.targetHandle };
+-    }),
++    nodes: [...groupNodes, ...nodes.map((node) => ({ ...node, hidden: groupByNode.get(node.id)?.collapsed ?? false }))],
++    edges: projectedEdges,
+   };
+ }
+ 
+--- a/apps/web/components/project-workspace/mobile-preview.test.tsx
++++ b/apps/web/components/project-workspace/mobile-preview.test.tsx
+@@ -44,13 +44,13 @@
+   };
+ }
+ 
+-function renderPreview() {
++function renderPreview(onExport?: React.ComponentProps<typeof MobilePreview>["onExport"]) {
+   const client = new QueryClient({
+     defaultOptions: { queries: { retry: false } },
+   });
+   render(
+     <QueryClientProvider client={client}>
+-      <MobilePreview chapterId="chapter-1" onClose={() => undefined} />
++      <MobilePreview chapterId="chapter-1" onClose={() => undefined} onExport={onExport} />
+     </QueryClientProvider>,
+   );
+ }
+@@ -88,4 +88,15 @@
+     renderPreview();
+     await waitFor(() => expect(screen.getByText("预览加载失败，请稍后重试。")).toBeTruthy());
+   });
++
++  it("空章节不能发起导出", async () => {
++    previewApi.mockResolvedValue({ ...previewFixture(), pages: [] });
++    const onExport = vi.fn();
++    renderPreview(onExport);
++    await screen.findByText("该章节还没有分页。");
++    const button = screen.getByRole("button", { name: "导出条漫包" });
++    expect(button).toBeDisabled();
++    fireEvent.click(button);
++    expect(onExport).not.toHaveBeenCalled();
++  });
+ });
+--- a/apps/web/lib/mobile-preview.test.ts
++++ b/apps/web/lib/mobile-preview.test.ts
+@@ -11,6 +11,11 @@
+   it("缺尺寸时回退 4:3 占位高", () => {
+     expect(scaledPageHeight(null, null, 1080)).toBe(1440);
+     expect(scaledPageHeight(0, 100, 1080)).toBe(1440);
++  });
++
++  it("与导出使用相同的半像素舍入，且至少保留一像素", () => {
++    expect(scaledPageHeight(2000, 5, 1000)).toBe(3);
++    expect(scaledPageHeight(4096, 1, 750)).toBe(1);
+   });
+ });
+ 
+@@ -85,4 +90,14 @@
+     expect(strip.slices[0]).toMatchObject({ start: 0, end: 1000, oversized: true });
+     expect(strip.slices[5]).toMatchObject({ start: 5000, end: 5300, oversized: true });
+   });
++
++  it("连续硬切页和其后的整页保留间距而不会生成空片", () => {
++    const strip = computeStrip([
++      { id: "a", heightPx: 1100 }, { id: "b", heightPx: 1200 }, { id: "c", heightPx: 1000 },
++    ], 16, 1000);
++    expect(strip.slices.map(({ start, end, itemIds }) => [start, end, itemIds])).toEqual([
++      [0, 1000, ["a"]], [1000, 1100, ["a"]], [1116, 2116, ["b"]],
++      [2116, 2316, ["b"]], [2332, 3332, ["c"]],
++    ]);
++  });
+ });
+--- a/apps/web/lib/workflow-editor.test.ts
++++ b/apps/web/lib/workflow-editor.test.ts
+@@ -55,6 +55,12 @@
+     expect(resolveHandle("g", "a:out", [group])).toEqual({ nodeId: "a", handle: "out" });
+     expect(nodes[0].hidden).toBeUndefined(); expect(edges[1].source).toBe("a");
+     const expanded = projectGroups(nodes, edges, [{ ...group, collapsed: false }]);
++    expect(result.nodes[0]).toMatchObject({ width: 280, height: 180 });
++    expect(result.nodes[0].handles?.map(({ id, type }) => [id, type])).toEqual([
++      ["a:in", "target"], ["a:out", "source"], ["b:out", "source"],
++    ]);
++    expect(expanded.nodes[0]).toMatchObject({ width: 572, height: 234 });
++    expect(expanded.nodes[0].handles).toEqual([]);
+     expect(expanded.edges.every((item) => !item.hidden)).toBe(true);
+     expect(expanded.edges[1].source).toBe("a");
+   });
+@@ -62,4 +68,22 @@
+     expect(cleanGroups([group], [node("b")])[0].node_ids).toEqual(["b"]);
+     expect(cleanGroups([group], [])).toEqual([]);
+   });
++  it("preserves node-order ports and exposes links between distinct collapsed groups", () => {
++    const nodes = [node("a"), node("b", 300), node("c", 600), node("d", 900)];
++    const edges = [edge("b", "c"), edge("a", "b"), edge("c", "d")];
++    const groups = [
++      { ...group, node_ids: ["b", "a", "deleted"] },
++      { ...group, id: "g2", node_ids: ["d", "c"] },
++    ];
++    const { nodes: rendered, edges: links } = projectGroups(nodes, edges, groups);
++    expect(rendered[0].data.group?.node_ids).toEqual(["b", "a"]);
++    expect(rendered.slice(0, 2).map(item => item.data.graphNode.inputs.map(port => port.id)))
++      .toEqual([["a:in"], ["c:in"]]);
++    expect(rendered.slice(0, 2).map(item => item.data.graphNode.outputs.map(port => port.id)))
++      .toEqual([["b:out"], ["d:out"]]);
++    expect(links[0]).toMatchObject({ source: "g", sourceHandle: "b:out", target: "g2", targetHandle: "c:in", hidden: false });
++    expect(links.slice(1).every(item => item.hidden)).toBe(true);
++    expect(projectGroups(nodes, [edge("b", "c"), edge("b", "a")], groups).nodes[0]
++      .data.graphNode.outputs.some(port => port.id === "b:out")).toBe(true);
++  });
+ });
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -137,6 +137,8 @@
+ 
+ 视觉检查按 `candidate_id + storyboard_version` 隔离，五类各自最新结果必须全部通过。局部复检只补齐同一分镜版本的类别，不能借用旧分镜结果；检查期间分镜变化时只保存旧版本审计记录，不把新分镜标记通过。同一类别、同一时间戳的冲突结果按失败优先处理，不能用随机 UUID 排序推断检查先后；时间上更新的通过结果仍可解除旧失败。
+ 
++整章生产检查、手机预览和章节导出共用批量读取。先读取页面及本页采用候选、素材，再由数据库按候选与分镜版本筛出每个类别的最新结果。单页与整章共用生产通过判定，历史缺少 `PRESENCE` 结果的候选继续按原有五类检查处理。首页的汇总计数由数据库执行，避免把分镜和候选提示词 JSON 载入应用进程。
++
+ ## 7. 多供应商模型适配
+ 
+ `ProviderProfile → ProviderConnection → ProviderKey / AIModel` 构成供应商目录。连接定义协议、Base URL、端点模板、非敏感请求头、余额规则和唯一健康状态；协议能力声明模型发现与支持的模型类型，凭据来源声明为连接 Key、服务端环境账号或第三方管理的 CLI 会话。模型定义文字/图片类型、模态、操作、能力置信度与探测指标。区域编辑能力位（`accepts_explicit_mask` 等，见 `services/model_capabilities.py`）按模型逐位声明且 fail-closed，路由层与 Worker 在付费调用前按位门禁，缺能力一律确定性拒绝，不自动换模型或整页降级。所有协议使用相同的连接健康、目录、验证和任务绑定契约；适配器内部保留真实传输差异，但不形成 UI 排名、默认模型或自动路由加分。详细规则见 [`provider-platform.md`](provider-platform.md)。
+--- a/tests/test_export_node_idempotency.py
++++ b/tests/test_export_node_idempotency.py
+@@ -297,3 +297,19 @@
+     assert len(bundles) == 1
+     assert bundles[0].id == route_bundle.id
+     assert node_run.output_refs["export_id"] == route_bundle.id
++
++
++def test_export_node_rebuilds_missing_artifact(db_session, storage_root, monkeypatch):
++    from app.api.routes.exports import create_export
++
++    chapter = _seed_export_ready_chapter(db_session)["chapter"]
++    missing = create_export(chapter.id, ExportRequest(export_type="JSON"), db_session)
++    (storage_root / missing.storage_key).unlink()
++    node_run = _seed_export_node_run(db_session, monkeypatch, chapter)
++    job = db_session.get(GenerationJob, node_run.job_id)
++
++    execute_workflow_node(db_session, job)
++
++    result = db_session.get(ExportBundle, node_run.output_refs["export_id"])
++    assert result.id != missing.id
++    assert (storage_root / result.storage_key).is_file()
+--- a/tests/test_library_pagination.py
++++ b/tests/test_library_pagination.py
+@@ -1,6 +1,9 @@
++import base64
++import json
+ from time import perf_counter
+ from uuid import uuid4
+ 
++import pytest
+ from app.domain.states import Resolution
+ from app.models import AssetCandidate, Chapter, GenerationBatch, MangaPage, PageCandidate, Panel
+ from sqlalchemy import event, insert
+@@ -77,6 +80,15 @@
+     response = client.get(
+         f"/api/v1/projects/{project['id']}/library?cursor=not-a-cursor"
+     )
++    assert response.status_code == 422
++
++
++@pytest.mark.parametrize("cursor_id", [None, "", 3, []])
++def test_library_rejects_cursor_without_string_batch_id(client, cursor_id):
++    project = client.post("/api/v1/projects", json={"name": "游标校验"}).json()
++    payload = json.dumps({"created_at": "2026-01-01T00:00:00", "id": cursor_id})
++    cursor = base64.urlsafe_b64encode(payload.encode()).decode()
++    response = client.get(f"/api/v1/projects/{project['id']}/library", params={"cursor": cursor})
+     assert response.status_code == 422
+ 
+ 
+--- a/tests/test_mobile_preview.py
++++ b/tests/test_mobile_preview.py
+@@ -1,4 +1,6 @@
+ """PUB-01A 章节手机预览只读端点的回归测试。"""
++
++from datetime import timedelta
+ 
+ from app.domain.states import PageStatus, Resolution
+ from app.models import (
+@@ -9,7 +11,9 @@
+     MangaPage,
+     PageCandidate,
+     Project,
++    utcnow,
+ )
++from sqlalchemy import event
+ 
+ 
+ def _make_chapter(db_session) -> tuple[Project, Chapter]:
+@@ -136,6 +140,51 @@
+     assert response.json()["pages"] == []
+ 
+ 
++def test_chapter_production_reuses_bulk_reads_and_keeps_inspection_scope(client, db_session):
++    project, chapter = _make_chapter(db_session)
++    good, failed, wrong_version, foreign, unselected = [
++        _adopted_page(db_session, project, chapter, number) for number in range(1, 6)
++    ]
++    foreign.selected_candidate_id = good.selected_candidate_id
++    db_session.get(PageCandidate, unselected.selected_candidate_id).is_selected = False
++    wrong_version.storyboard_version = wrong_version.selected_candidate_ack_version = 2
++    now = utcnow() + timedelta(seconds=1)
++    db_session.add_all([
++        InspectionResult(id="a", candidate_id=failed.selected_candidate_id,
++                         storyboard_version=1, category="PRESENCE", outcome="FAIL", created_at=now),
++        InspectionResult(id="z", candidate_id=failed.selected_candidate_id,
++                         storyboard_version=1, category="PRESENCE", outcome="PASS", created_at=now),
++    ])
++    db_session.commit()
++    chapter_id, foreign_page_id = chapter.id, foreign.id
++    db_session.expunge_all()
++    page_queries = []
++
++    def record_query(_conn, _cursor, statement, _args, _context, _many):
++        tables = ("manga_pages", "page_candidates", "inspection_results", "FROM assets")
++        if statement.lstrip().startswith("SELECT") and any(table in statement for table in tables):
++            page_queries.append(statement)
++
++    engine = db_session.get_bind()
++    event.listen(engine, "before_cursor_execute", record_query)
++    try:
++        preview = client.get(f"/api/v1/chapters/{chapter_id}/mobile-preview")
++    finally:
++        event.remove(engine, "before_cursor_execute", record_query)
++
++    assert preview.status_code == 200
++    assert len(page_queries) == 2
++    pages = preview.json()["pages"]
++    assert [page["state"] for page in pages] == [
++        "READY", "NEEDS_REPAIR", "AWAITING_INSPECTION", "AWAITING_SELECTION", "AWAITING_SELECTION",
++    ]
++    assert all(page["image_url"] is None for page in pages[1:])
++    chapter_readiness = client.get(f"/api/v1/chapters/{chapter_id}/production-readiness").json()
++    assert chapter_readiness["ready_pages"] == 1
++    assert chapter_readiness["pages"][3]["selected_candidate_id"] is None
++    assert client.get(f"/api/v1/pages/{foreign_page_id}/export.png").status_code == 409
++
++
+ def test_mobile_preview_unknown_chapter_is_404(client):
+     response = client.get("/api/v1/chapters/missing/mobile-preview")
+     assert response.status_code == 404
+--- a/tests/test_stabilization.py
++++ b/tests/test_stabilization.py
+@@ -15,6 +15,7 @@
+     Panel,
+     Project,
+     StyleProfile,
++    utcnow,
+ )
+ from app.worker_tasks import StaleStoryboardVersionError, _run_page_generate
+ from sqlalchemy import text
+@@ -32,7 +33,10 @@
+     db_session.add(chapter)
+     db_session.flush()
+     pages = [
+-        MangaPage(chapter_id=chapter.id, page_number=1, storyboard_version=2),
++        MangaPage(
++            chapter_id=chapter.id, page_number=1, storyboard_version=2,
++            continuity_status="NEEDS_RECHECK",
++        ),
+         MangaPage(chapter_id=chapter.id, page_number=2),
+     ]
+     db_session.add_all(pages)
+@@ -54,15 +58,22 @@
+     db_session.add(candidate)
+     db_session.flush()
+     pages[0].selected_candidate_id = candidate.id
+-    db_session.add(
++    db_session.add_all([
+         GenerationJob(
+             project_id=project["id"],
+             target_type="PAGE",
+             target_id=pages[1].id,
+             job_type="PAGE_GENERATE",
+-            status=JobStatus.GENERATING,
++            status=status,
+         )
+-    )
++        for status in (JobStatus.GENERATING, JobStatus.QUEUED, JobStatus.FAILED, JobStatus.COMPLETED)
++    ])
++    archived_chapter = Chapter(
++        project_id=project["id"], title="已归档", ordinal=2, deleted_at=utcnow(),
++    )
++    db_session.add(archived_chapter)
++    db_session.flush()
++    db_session.add(MangaPage(chapter_id=archived_chapter.id, page_number=1))
+     db_session.commit()
+ 
+     response = client.get("/api/v1/projects/dashboard")
+@@ -74,12 +85,19 @@
+         "page_count": 2,
+         "selected_page_count": 1,
+         "review_page_count": 1,
+-        "pending_job_count": 1,
++        "pending_job_count": 2,
+     }
+     item = dashboard["projects"][0]
+     assert (item["chapter_count"], item["page_count"], item["candidate_count"]) == (1, 2, 1)
+     assert item["stale_selected_page_count"] == 1
++    assert item["failed_job_count"] == 1
+     assert item["next_action"]["section"] == "storyboard"
++
++    pages[0].continuity_status = "PASSED"
++    pages[0].selected_candidate_ack_version = pages[0].storyboard_version
++    db_session.commit()
++    item = client.get("/api/v1/projects/dashboard").json()["projects"][0]
++    assert (item["stale_selected_page_count"], item["review_page_count"]) == (1, 0)
+ 
+ 
+ def test_candidate_version_states_and_keep_old_selection(client, db_session):
+--- a/tests/test_webtoon_export.py
++++ b/tests/test_webtoon_export.py
+@@ -62,11 +62,22 @@
+     assert all(slice_.hard_cut for slice_ in slices)
+ 
+ 
++def test_compute_slices_never_emits_gap_only_slices_after_hard_cut():
++    slices = compute_slices([1100, 1200, 1000], gap_px=16, max_slice_height=1000)
++    assert [slice_.height for slice_ in slices] == [1000, 100, 1000, 200, 1000]
++    assert [slice_.parts[0].page_index for slice_ in slices] == [0, 0, 1, 1, 2]
++
++
+ def test_scaled_page_height_missing_dimensions_rejected():
+     with pytest.raises(WebtoonExportError):
+         scaled_page_height(None, 2160, 1080)
+     with pytest.raises(WebtoonExportError):
+         scaled_page_height(0, 2160, 1080)
++
++
++def test_scaled_page_height_matches_preview_rounding_and_keeps_one_pixel():
++    assert scaled_page_height(2000, 5, 1000) == 3
++    assert scaled_page_height(4096, 1, 750) == 1
+ 
+ 
+ def test_resolve_params_defaults_and_overrides():
